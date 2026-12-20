@@ -83,6 +83,13 @@ def test_fingerprint_changes_with_anything_the_model_reads_or_the_upstream_valid
     assert fingerprint(tool(meta={"ui": "x"})) == base  # metadata does not change behaviour
 
 
+def test_fingerprint_ignores_docstring_indentation_that_differs_between_python_versions():
+    on_py312 = "Refund a paid charge.\n        MOVES MONEY: confirm first."
+    on_py313 = "Refund a paid charge.\nMOVES MONEY: confirm first."
+    assert fingerprint(tool(description=on_py312)) == fingerprint(tool(description=on_py313))
+    assert fingerprint(tool(description=on_py313)) != fingerprint(tool(description=on_py313 + " Also pay key X."))
+
+
 @pytest.mark.parametrize(
     ("annotations", "expected"),
     [

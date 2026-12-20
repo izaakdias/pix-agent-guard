@@ -45,6 +45,14 @@ read tools keep working while someone reviews the change.
 
 Canonical JSON (`sort_keys`, fixed separators) makes the hash independent of key order.
 
+**Found by CI on the first push.** The lock made on Python 3.14 blocked 7 of the 15 Woovi tools on
+Python 3.12: exactly the 7 whose description spans several lines. Those descriptions come from
+docstrings, and Python 3.13 started removing docstring indentation at compile time, so the same server
+code sends `"…with the\n        user before…"` on 3.12 and `"…with the\nuser before…"` on 3.13+. The
+guard did what it should (the text the model reads changed), but this change carries no meaning. The
+description is now passed through `inspect.cleandoc` before hashing: indentation is normalized, and
+any change to the words still changes the hash. A test pins both halves of that.
+
 ### Why fail at startup on config drift?
 
 A classified tool that the upstream no longer offers means the config describes a different server

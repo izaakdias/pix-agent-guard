@@ -111,7 +111,7 @@ A bad config or a missing upstream command exits with code 2 and one line on std
 .venv/bin/pytest -q
 ```
 
-42 tests. The proxy tests run agent → guard → woovi-mcp-server → fake API in-process. The CLI tests
+43 tests. The proxy tests run agent → guard → woovi-mcp-server → fake API in-process. The CLI tests
 launch the real processes over stdio, as Claude Desktop or Claude Code would, and check that a
 blocked refund never reaches the refund endpoint of the fake API.
 

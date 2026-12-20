@@ -46,6 +46,14 @@ ferramentas de leitura continuam funcionando enquanto alguém revisa a mudança.
 
 O JSON canônico (`sort_keys`, separadores fixos) torna o hash independente da ordem das chaves.
 
+**Encontrado pelo CI no primeiro push.** O lock gerado no Python 3.14 bloqueou 7 das 15 ferramentas da
+Woovi no Python 3.12: exatamente as 7 com descrição de várias linhas. Essas descrições vêm de
+docstrings, e o Python 3.13 passou a remover a indentação das docstrings na compilação. Então o mesmo
+código do servidor envia `"…with the\n        user before…"` no 3.12 e `"…with the\nuser before…"` no
+3.13+. O guard fez o que devia (o texto que o modelo lê mudou), mas essa mudança não tem significado.
+Agora a descrição passa por `inspect.cleandoc` antes do hash: a indentação é normalizada, e qualquer
+mudança nas palavras ainda muda o hash. Um teste garante as duas metades.
+
 ### Por que falhar na inicialização quando a configuração diverge?
 
 Uma ferramenta classificada que o upstream não oferece mais significa que a configuração descreve outro

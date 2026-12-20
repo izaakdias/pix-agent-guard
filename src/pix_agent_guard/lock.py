@@ -9,6 +9,7 @@ or that has none, is hidden and blocked until someone reviews it and re-runs `pi
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,11 @@ _PINNED_FIELDS = ("name", "title", "description", "input_schema", "output_schema
 
 def fingerprint(tool: types.Tool) -> str:
     pinned: dict[str, Any] = tool.model_dump(mode="json", by_alias=True, include=set(_PINNED_FIELDS))
+    if isinstance(pinned.get("description"), str):
+        # Descriptions often come from docstrings, and Python 3.13 started removing their indentation
+        # at compile time. The same server would hash differently on 3.12 and 3.13 although the words
+        # are the same, so indentation is normalized. Any change to the text still changes the hash.
+        pinned["description"] = inspect.cleandoc(pinned["description"])
     canonical = json.dumps(pinned, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
