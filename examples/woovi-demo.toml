@@ -1,0 +1,35 @@
+# pix-agent-guard in front of woovi-mcp-server in demo mode (an in-memory fake of the Woovi API).
+# Run from this folder:  pix-agent-guard serve --config woovi-demo.toml
+
+[upstream]
+command = "woovi-mcp"
+args = ["--demo"]
+# For the Woovi sandbox, drop "--demo" and pass the AppID through without writing it here:
+# env_passthrough = ["WOOVI_APP_ID", "WOOVI_BASE_URL"]
+
+# Every tool the upstream offers must be classified here to be exposed. Anything else is hidden
+# and refused (deny by default). The upstream's own annotations never decide the class.
+[tools]
+read = [
+  "get_balance",
+  "get_charge",
+  "get_customer",
+  "get_customer_charges",
+  "get_refund",
+  "get_transactions",
+  "list_accounts",
+  "list_charges",
+  "list_customers",
+  "list_webhook_events",
+  "reconcile_payments",
+  "summarize_sales",
+]
+write = ["create_charge", "create_customer"]
+money_out = ["create_refund"]
+
+[lock]
+path = "woovi-demo.lock.json"
+
+[policy]
+# What happens to money_out tools. "deny" is the only mode until per-agent mandates exist.
+money_out = "deny"

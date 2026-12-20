@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pix-agent-guard"
+version = "0.1.0"
+description = "MCP proxy that decides what an AI agent may do with money-moving Pix tools, before the call reaches the payment API."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+  "mcp[cli]>=2.3,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.24",
+  "ruff>=0.6",
+  # The upstream used in tests and in the demo: the Woovi MCP server with its in-memory fake API.
+  "woovi-mcp-server @ git+https://github.com/izaakdias/woovi-mcp-server@b15c5031d2f11e2671aa8a3497bf4f2109d7b166",
+]
+
+[project.scripts]
+pix-agent-guard = "pix_agent_guard.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pix_agent_guard"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
