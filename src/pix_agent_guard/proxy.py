@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import mcp_types as types
@@ -18,6 +20,7 @@ from . import __version__
 from .config import GuardConfig
 from .guard import Guard
 from .lock import read_lock
+from .mandate import load_mandate, public_key_from_text
 
 audit_log = logging.getLogger("pix_agent_guard.audit")
 
@@ -50,35 +53,55 @@ def audit(event: str, **fields: Any) -> None:
     audit_log.info(json.dumps({"event": event, **fields}, ensure_ascii=False, sort_keys=True))
 
 
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 async def build_guard(config: GuardConfig, upstream: Client) -> Guard:
-    guard = Guard(config, read_lock(config.lock_path), await list_all_tools(upstream))
-    audit(
-        "startup",
-        exposed={name: cls.label for name, (_, cls) in sorted(guard.exposed.items())},
-        blocked=dict(sorted(guard.blocked.items())),
-    )
+    mandate = None
+    if config.mandate is not None:
+        keys = {kid: public_key_from_text(pub, f"mandate.keys.{kid}") for kid, pub in config.mandate.keys.items()}
+        mandate = load_mandate(config.mandate.path, keys)
+    guard = Guard(config, read_lock(config.lock_path), await list_all_tools(upstream), mandate)
+    startup: dict[str, Any] = {
+        "exposed": {name: cls.label for name, (_, cls) in sorted(guard.exposed.items())},
+        "blocked": dict(sorted(guard.blocked.items())),
+        "money_out": config.money_out,
+    }
+    if mandate is not None:
+        startup["mandate"] = {
+            "id": mandate.mandate_id,
+            "agent_id": mandate.agent_id,
+            "key_id": mandate.key_id,
+            "not_before": mandate.not_before.isoformat(),
+            "expires_at": mandate.expires_at.isoformat(),
+            "tools": sorted(mandate.tools),
+        }
+    audit("startup", **startup)
     return guard
 
 
-def build_proxy(guard: Guard, upstream: Client) -> Server[Any]:
+def build_proxy(guard: Guard, upstream: Client, *, clock: Callable[[], datetime] = utc_now) -> Server[Any]:
     async def on_list_tools(_ctx: Any, _params: types.PaginatedRequestParams | None) -> types.ListToolsResult:
         return types.ListToolsResult(tools=guard.tools())
 
     async def on_call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
-        decision = guard.decide(params.name)
-        arg_keys = sorted((params.arguments or {}).keys())
+        # One copy is both checked and forwarded, so nothing can change between the decision and the call.
+        arguments = dict(params.arguments or {})
+        decision = guard.decide(params.name, arguments, clock())
         audit(
             "decision",
             tool=params.name,
             tool_class=decision.tool_class.label if decision.tool_class else None,
             allowed=decision.allowed,
             reason=decision.reason,
-            arg_keys=arg_keys,
+            mandate_id=decision.mandate_id,
+            arg_keys=sorted(arguments),
         )
         if not decision.allowed:
             return blocked_result(decision.reason)
         try:
-            return await upstream.call_tool(params.name, params.arguments or {})
+            return await upstream.call_tool(params.name, arguments)
         except MCPError as e:
             audit("upstream_error", tool=params.name, code=e.code)
             return types.CallToolResult(

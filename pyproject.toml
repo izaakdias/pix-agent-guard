@@ -11,12 +11,14 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
   "mcp[cli]>=2.3,<3",
+  "cryptography>=43",  # Ed25519 signatures on mandates
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8",
   "pytest-asyncio>=0.24",
+  "hypothesis>=6.100",
   "ruff>=0.6",
   # The upstream used in tests and in the demo: the Woovi MCP server with its in-memory fake API.
   "woovi-mcp-server @ git+https://github.com/izaakdias/woovi-mcp-server@b15c5031d2f11e2671aa8a3497bf4f2109d7b166",

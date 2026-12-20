@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -77,3 +78,68 @@ def test_missing_upstream_command_exits_with_code_2(tmp_path):
     assert result.returncode == 2
     assert "cannot launch the upstream command 'no-such-upstream': not found" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def write_mandate_setup(tmp_path: Path, *, agent_id: str = "support-bot") -> Path:
+    """keygen + sign through the CLI, with a mandate valid around the real current time."""
+    from datetime import UTC, datetime, timedelta
+
+    from .conftest import mandate_data
+
+    out = run_cli("keygen", "--kid", "ops", "--out", str(tmp_path / "ops.key"), cwd=tmp_path)
+    assert out.returncode == 0, out.stderr
+    key_line = out.stdout.strip()
+    now = datetime.now(UTC)
+    data = {
+        **mandate_data(),
+        "agent_id": agent_id,
+        "not_before": (now - timedelta(hours=1)).isoformat(),
+        "expires_at": (now + timedelta(hours=1)).isoformat(),
+    }
+    (tmp_path / "bot.mandate.json").write_text(json.dumps(data))
+    signed = run_cli(
+        "sign", "bot.mandate.json", "--key", "ops.key", "--kid", "ops", "--out", "bot.mandate.jws", cwd=tmp_path
+    )
+    assert signed.returncode == 0, signed.stderr
+
+    text = (EXAMPLES / "woovi-mandate.toml").read_text()
+    text = text.replace('command = "woovi-mcp"', f'command = "{Path(sys.executable).parent / "woovi-mcp"}"')
+    text = text.replace('path = "support-bot.mandate.jws"', 'path = "bot.mandate.jws"')
+    text = text.replace('demo-issuer = "uDCMF5ZGBNnx6Ap7W8AbxpBeQvtdl-TXKvDPwA_mxKA"', key_line)
+    shutil.copy(EXAMPLES / "woovi-demo.lock.json", tmp_path / "woovi-demo.lock.json")
+    config = tmp_path / "guard.toml"
+    config.write_text(text)
+    return config
+
+
+async def test_keygen_sign_and_serve_with_a_mandate_over_stdio(tmp_path):
+    config = write_mandate_setup(tmp_path)
+    async with Client(serve_params(config)) as agent:
+        small = await agent.call_tool("create_refund", {"charge_id": "order-1001", "value_cents": 2000})
+        too_big = await agent.call_tool("create_refund", {"charge_id": "order-1001", "value_cents": 4590})
+    assert not small.is_error, small.content[0].text
+    assert too_big.is_error and "limit per call (R$ 30,00)" in too_big.content[0].text
+
+
+def test_tampered_mandate_stops_the_guard(tmp_path):
+    config = write_mandate_setup(tmp_path)
+    header, payload, sig = (tmp_path / "bot.mandate.jws").read_text().strip().split(".")
+    (tmp_path / "bot.mandate.jws").write_text(f"{header}.{payload[:-4]}AAAA.{sig}")
+    result = run_cli("serve", "--config", str(config), cwd=tmp_path)
+    assert result.returncode == 2
+    assert "bot.mandate.jws:" in result.stderr and "Traceback" not in result.stderr
+
+
+def test_mandate_for_another_agent_stops_the_guard(tmp_path):
+    config = write_mandate_setup(tmp_path, agent_id="finance-bot")
+    result = run_cli("serve", "--config", str(config), cwd=tmp_path)
+    assert result.returncode == 2
+    assert "the mandate is for agent 'finance-bot', but this guard serves 'support-bot'" in result.stderr
+
+
+def test_sign_refuses_an_invalid_mandate(tmp_path):
+    run_cli("keygen", "--kid", "ops", "--out", "ops.key", cwd=tmp_path)
+    (tmp_path / "m.json").write_text('{"version": 1, "agent_id": "a", "agent_id": "b"}')
+    result = run_cli("sign", "m.json", "--key", "ops.key", "--kid", "ops", "--out", "m.jws", cwd=tmp_path)
+    assert result.returncode == 2 and "duplicate key(s) in JSON: agent_id" in result.stderr
+    assert not (tmp_path / "m.jws").exists()

@@ -55,21 +55,39 @@ class Upstream:
 
 
 @dataclass(frozen=True)
+class MoneyArgs:
+    """Which arguments of a money_out tool carry the amount (in centavos) and what it acts on."""
+
+    amount: str
+    target: str | None = None
+
+
+@dataclass(frozen=True)
+class MandateSettings:
+    path: Path
+    agent_id: str  # the agent this guard instance serves; a mandate for any other agent is refused
+    keys: dict[str, str]  # key id -> Ed25519 public key (base64url). Public keys are not secrets.
+    revoked: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class GuardConfig:
     upstream: Upstream
     tools: dict[str, ToolClass]
     lock_path: Path
     money_out: str = "deny"
+    mandate: MandateSettings | None = None
+    money_args: dict[str, MoneyArgs] = field(default_factory=dict)
     source: Path | None = field(default=None, compare=False)
 
     def tools_of(self, cls: ToolClass) -> list[str]:
         return sorted(name for name, c in self.tools.items() if c is cls)
 
 
-_TOP_KEYS = {"upstream", "tools", "lock", "policy"}
+_TOP_KEYS = {"upstream", "tools", "lock", "policy", "mandate", "money_out_args"}
 _UPSTREAM_KEYS = {"command", "args", "url", "env_passthrough"}
 _TOOLS_KEYS = {c.label for c in ToolClass}
-_MONEY_OUT_MODES = {"deny"}  # mandates (per-agent limits) add the "mandate" mode in milestone 2
+_MONEY_OUT_MODES = {"deny", "mandate"}
 
 
 def load_config(path: str | Path) -> GuardConfig:
@@ -113,9 +131,7 @@ def parse_config(data: dict[str, Any], *, base_dir: Path = Path("."), source: Pa
 
     lock = _table(data, "lock", required=True)
     _no_unknown_keys("[lock]", lock, {"path"})
-    lock_path = Path(_str(lock.get("path"), "lock.path"))
-    if not lock_path.is_absolute():
-        lock_path = base_dir / lock_path
+    lock_path = _path(lock.get("path"), "lock.path", base_dir)
 
     policy = _table(data, "policy", required=False)
     _no_unknown_keys("[policy]", policy, {"money_out"})
@@ -123,7 +139,61 @@ def parse_config(data: dict[str, Any], *, base_dir: Path = Path("."), source: Pa
     if money_out not in _MONEY_OUT_MODES:
         raise ConfigError(f"policy.money_out must be one of {sorted(_MONEY_OUT_MODES)}, got {money_out!r}")
 
-    return GuardConfig(upstream=upstream, tools=tools, lock_path=lock_path, money_out=money_out, source=source)
+    mandate, money_args = None, {}
+    if money_out == "deny":
+        # Settings that would do nothing are refused, so nobody believes limits apply when they don't.
+        for key in ("mandate", "money_out_args"):
+            if key in data:
+                raise ConfigError(f'[{key}] has no effect while policy.money_out = "deny"')
+    else:
+        mandate = _mandate_settings(_table(data, "mandate", required=True), base_dir)
+        money_args = _money_args(_table(data, "money_out_args", required=True), tools)
+
+    return GuardConfig(
+        upstream=upstream,
+        tools=tools,
+        lock_path=lock_path,
+        money_out=money_out,
+        mandate=mandate,
+        money_args=money_args,
+        source=source,
+    )
+
+
+def _mandate_settings(table: dict[str, Any], base_dir: Path) -> MandateSettings:
+    _no_unknown_keys("[mandate]", table, {"path", "agent_id", "keys", "revoked"})
+    keys = table.get("keys")
+    if not isinstance(keys, dict) or not keys:
+        raise ConfigError("[mandate.keys] must map at least one key id to a public key")
+    for kid, pub in keys.items():
+        _str(pub, f"mandate.keys.{kid}")
+    return MandateSettings(
+        path=_path(table.get("path"), "mandate.path", base_dir),
+        agent_id=_str(table.get("agent_id"), "mandate.agent_id"),
+        keys=dict(keys),
+        revoked=frozenset(_str_list(table.get("revoked", []), "mandate.revoked")),
+    )
+
+
+def _money_args(table: dict[str, Any], tools: dict[str, ToolClass]) -> dict[str, MoneyArgs]:
+    money_out = {name for name, cls in tools.items() if cls is ToolClass.MONEY_OUT}
+    out: dict[str, MoneyArgs] = {}
+    for name, spec in table.items():
+        if name not in money_out:
+            raise ConfigError(f"[money_out_args.{name}]: {name!r} is not classified as money_out")
+        if not isinstance(spec, dict):
+            raise ConfigError(f"[money_out_args.{name}] must be a table")
+        _no_unknown_keys(f"[money_out_args.{name}]", spec, {"amount", "target"})
+        target = spec.get("target")
+        out[name] = MoneyArgs(
+            amount=_str(spec.get("amount"), f"money_out_args.{name}.amount"),
+            target=_str(target, f"money_out_args.{name}.target") if target is not None else None,
+        )
+    missing = sorted(money_out - set(out))
+    if missing:
+        # Without knowing which argument is the amount, a limit cannot be checked.
+        raise ConfigError(f"money_out tool(s) without [money_out_args]: {', '.join(missing)}")
+    return out
 
 
 def _table(data: dict[str, Any], key: str, *, required: bool) -> dict[str, Any]:
@@ -142,6 +212,11 @@ def _no_unknown_keys(where: str, table: dict[str, Any], allowed: set[str]) -> No
     unknown = sorted(set(table) - allowed)
     if unknown:
         raise ConfigError(f"unknown key(s) in {where}: {', '.join(unknown)}")
+
+
+def _path(value: Any, where: str, base_dir: Path) -> Path:
+    path = Path(_str(value, where))
+    return path if path.is_absolute() else base_dir / path
 
 
 def _str(value: Any, where: str) -> str:

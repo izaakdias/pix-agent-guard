@@ -6,13 +6,17 @@ This module does no I/O, so every rule can be tested without a server.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
 import mcp_types as types
 
 from .config import ConfigError, GuardConfig, ToolClass
 from .lock import fingerprint
+from .mandate import Mandate
+from .policy import MandatePolicy
 
 
 @dataclass(frozen=True)
@@ -20,6 +24,7 @@ class Decision:
     allowed: bool
     reason: str
     tool_class: ToolClass | None = None
+    mandate_id: str | None = None
 
 
 def claimed_class(tool: types.Tool) -> ToolClass | None:
@@ -41,7 +46,13 @@ def claimed_class(tool: types.Tool) -> ToolClass | None:
 class Guard:
     """Built once from the upstream's tool listing at startup."""
 
-    def __init__(self, config: GuardConfig, lock: dict[str, str], upstream_tools: Iterable[types.Tool]) -> None:
+    def __init__(
+        self,
+        config: GuardConfig,
+        lock: dict[str, str],
+        upstream_tools: Iterable[types.Tool],
+        mandate: Mandate | None = None,
+    ) -> None:
         self.config = config
         listed = {t.name: t for t in upstream_tools}
 
@@ -77,16 +88,50 @@ class Guard:
             else:
                 self.exposed[name] = (tool, cls)
 
+        self.policy: MandatePolicy | None = None
+        if config.money_out == "mandate":
+            if mandate is None:
+                raise ConfigError('policy.money_out = "mandate" needs a verified mandate')
+            self.policy = MandatePolicy(mandate, config.money_args, config.mandate.revoked if config.mandate else None)
+            self._check_mandate(mandate, listed)
+        elif mandate is not None:
+            raise ConfigError('a mandate was given, but policy.money_out = "deny"')
+
+    def _check_mandate(self, mandate: Mandate, listed: Mapping[str, types.Tool]) -> None:
+        settings = self.config.mandate
+        assert settings is not None
+        if mandate.agent_id != settings.agent_id:
+            # A mandate issued to another agent (maybe one with higher limits) must not be reusable here.
+            raise ConfigError(
+                f"the mandate is for agent {mandate.agent_id!r}, but this guard serves {settings.agent_id!r}"
+            )
+        for tool, rule in mandate.tools.items():
+            if self.config.tools.get(tool) is not ToolClass.MONEY_OUT:
+                raise ConfigError(f"the mandate covers {tool!r}, which is not classified as money_out")
+            args = self.config.money_args[tool]
+            if not rule.any_target and args.target is None:
+                raise ConfigError(f"the mandate limits targets of {tool!r}, but [money_out_args.{tool}] names none")
+        for tool, args in self.config.money_args.items():
+            # The lock pins the schema, but this catches a config that names the wrong argument.
+            properties = (listed[tool].input_schema or {}).get("properties", {})
+            for arg in filter(None, (args.amount, args.target)):
+                if arg not in properties:
+                    raise ConfigError(f"[money_out_args.{tool}] names {arg!r}, which {tool!r} does not take")
+
     def tools(self) -> list[types.Tool]:
         return [tool for tool, _ in self.exposed.values()]
 
-    def decide(self, name: str) -> Decision:
+    def decide(self, name: str, arguments: Mapping[str, Any], now: datetime) -> Decision:
+        """Decide one call. For a money_out tool that is allowed, the spend is recorded as part of
+        the decision, so the caller must forward the call (with these exact arguments) or nothing."""
         if name in self.blocked:
             return Decision(False, self.blocked[name])
         if name not in self.exposed:
             return Decision(False, "the upstream offers no such tool")
         _, cls = self.exposed[name]
-        if cls is ToolClass.MONEY_OUT:
-            # The only money_out mode today is "deny": no mandate system exists yet to allow it.
+        if cls is not ToolClass.MONEY_OUT:
+            return Decision(True, f"{cls.label} tool", cls)
+        if self.policy is None:
             return Decision(False, "the tool moves money and no mandate allows this agent to use it", cls)
-        return Decision(True, f"{cls.label} tool", cls)
+        verdict = self.policy.authorize(name, arguments, now)
+        return Decision(verdict.allowed, verdict.reason, cls, self.policy.mandate.mandate_id)

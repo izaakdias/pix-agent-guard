@@ -1,0 +1,46 @@
+# pix-agent-guard in front of woovi-mcp-server in demo mode, with a signed mandate that lets the
+# agent "support-bot" issue small refunds. Run from this folder:
+#   pix-agent-guard serve --config woovi-mandate.toml
+
+[upstream]
+command = "woovi-mcp"
+args = ["--demo"]
+
+[tools]
+read = [
+  "get_balance",
+  "get_charge",
+  "get_customer",
+  "get_customer_charges",
+  "get_refund",
+  "get_transactions",
+  "list_accounts",
+  "list_charges",
+  "list_customers",
+  "list_webhook_events",
+  "reconcile_payments",
+  "summarize_sales",
+]
+write = ["create_charge", "create_customer"]
+money_out = ["create_refund"]
+
+[lock]
+path = "woovi-demo.lock.json"   # same upstream as woovi-demo.toml, so the same pinned tools
+
+[policy]
+money_out = "mandate"
+
+[mandate]
+path = "support-bot.mandate.jws"   # signed from support-bot.mandate.json
+agent_id = "support-bot"           # a mandate issued to any other agent is refused
+revoked = []                       # mandate ids to refuse even when signed and in date
+
+# Public keys of mandate issuers. The demo key's private half was thrown away after signing the
+# example, so nobody can issue more mandates under it.
+[mandate.keys]
+demo-issuer = "uDCMF5ZGBNnx6Ap7W8AbxpBeQvtdl-TXKvDPwA_mxKA"
+
+# Which argument of each money_out tool is the amount in centavos, and which names what it acts on.
+[money_out_args.create_refund]
+amount = "value_cents"
+target = "charge_id"

@@ -114,3 +114,52 @@ def test_lock_round_trip_and_errors(tmp_path):
     path.write_text('{"version": 9, "tools": {}}')
     with pytest.raises(ConfigError, match="not a version 1"):
         read_lock(path)
+
+
+MANDATE_MODE = {
+    **BASE,
+    "policy": {"money_out": "mandate"},
+    "mandate": {"path": "bot.mandate.jws", "agent_id": "support-bot", "keys": {"ops": "abc"}},
+    "money_out_args": {"create_refund": {"amount": "value_cents", "target": "charge_id"}},
+}
+
+
+def mandate_mode(**changes):
+    data = copy.deepcopy(MANDATE_MODE)
+    for key, value in changes.items():
+        if value is None:
+            data.pop(key)
+        else:
+            data[key] = value
+    return data
+
+
+def test_mandate_mode_config():
+    config = parse_config(MANDATE_MODE, base_dir=Path("/etc/guard"))
+    assert config.money_out == "mandate"
+    assert config.mandate.path == Path("/etc/guard/bot.mandate.jws") and config.mandate.revoked == frozenset()
+    assert config.money_args["create_refund"].target == "charge_id"
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (mandate_mode(mandate=None), "missing \\[mandate\\]"),
+        (mandate_mode(money_out_args=None), "missing \\[money_out_args\\]"),
+        (mandate_mode(money_out_args={}), "money_out tool\\(s\\) without \\[money_out_args\\]: create_refund"),
+        (
+            mandate_mode(money_out_args={**MANDATE_MODE["money_out_args"], "get_balance": {"amount": "x"}}),
+            "'get_balance' is not classified as money_out",
+        ),
+        (mandate_mode(money_out_args={"create_refund": {"target": "charge_id"}}), "amount must be"),
+        (mandate_mode(money_out_args={"create_refund": {"amount": "v", "max": 1}}), "unknown key"),
+        (mandate_mode(mandate={**MANDATE_MODE["mandate"], "keys": {}}), "at least one key"),
+        (mandate_mode(mandate={**MANDATE_MODE["mandate"], "agent_id": ""}), "agent_id must be"),
+        (mandate_mode(mandate={**MANDATE_MODE["mandate"], "limit": 5}), "unknown key"),
+        ({**BASE, "mandate": MANDATE_MODE["mandate"]}, 'no effect while policy.money_out = "deny"'),
+        ({**BASE, "money_out_args": MANDATE_MODE["money_out_args"]}, 'no effect while policy.money_out = "deny"'),
+    ],
+)
+def test_invalid_mandate_mode_configs(data, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_config(data)

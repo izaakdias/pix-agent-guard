@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "mandate_id": "m-support-bot-2026-12",
+  "agent_id": "support-bot",
+  "issued_at": "2026-12-20T20:00:00-03:00",
+  "not_before": "2026-12-20T00:00:00-03:00",
+  "expires_at": "2027-12-31T23:59:59-03:00",
+  "timezone": "America/Sao_Paulo",
+  "tools": {
+    "create_refund": {
+      "max_per_call_cents": 3000,
+      "max_per_day_cents": 5000,
+      "max_per_month_cents": 20000,
+      "max_calls_per_day": 5,
+      "targets": ["order-*"]
+    }
+  }
+}

@@ -1,15 +1,19 @@
 """Command line.
 
-pix-agent-guard lock  --config guard.toml   # pin the reviewed definition of each classified tool
-pix-agent-guard serve --config guard.toml   # serve the guarded tools over stdio
+pix-agent-guard lock   --config guard.toml   # pin the reviewed definition of each classified tool
+pix-agent-guard serve  --config guard.toml   # serve the guarded tools over stdio
+pix-agent-guard keygen --kid ops-2026 --out ops-2026.key          # issuer key pair (keep the .key away from agents)
+pix-agent-guard sign   --key ops-2026.key --kid ops-2026 mandate.json --out agent.mandate.jws
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import os
 import sys
+from pathlib import Path
 
 import anyio
 from mcp import Client, StdioServerParameters
@@ -18,6 +22,7 @@ from mcp.server.stdio import stdio_server
 from .config import ConfigError, GuardConfig, find_startup_error, load_config
 from .guard import Guard
 from .lock import fingerprint, write_lock
+from .mandate import generate_key, load_private_key, public_key_text, sign_mandate
 from .proxy import build_guard, build_proxy, list_all_tools
 
 
@@ -39,8 +44,8 @@ async def lock(config: GuardConfig) -> None:
         listed = await list_all_tools(upstream)
     fingerprints = {t.name: fingerprint(t) for t in listed if t.name in config.tools}
     # Run the same checks `serve` runs (every classified tool exists, no classification weaker than
-    # the upstream's own annotations) before writing anything.
-    guard = Guard(config, fingerprints, listed)
+    # the upstream's own annotations) before writing anything. Pinning tools needs no mandate.
+    guard = Guard(dataclasses.replace(config, money_out="deny", mandate=None, money_args={}), fingerprints, listed)
     write_lock(config.lock_path, fingerprints)
     for name, (_, cls) in sorted(guard.exposed.items()):
         print(f"locked  {cls.label:<9} {name}  {fingerprints[name]}", file=sys.stderr)
@@ -57,19 +62,52 @@ async def serve(config: GuardConfig) -> None:
             await server.run(read, write, server.create_initialization_options())
 
 
+def keygen(args: argparse.Namespace) -> None:
+    key = generate_key(Path(args.out))
+    print(
+        f"wrote private key {args.out} (mode 600). Keep it with the mandate issuer, never next to an agent.",
+        file=sys.stderr,
+    )
+    print("Add this line under [mandate.keys] in the guard's config:", file=sys.stderr)
+    print(f'{args.kid} = "{public_key_text(key.public_key())}"')
+
+
+def sign(args: argparse.Namespace) -> None:
+    try:
+        payload = Path(args.mandate).read_bytes()
+    except FileNotFoundError as e:
+        raise ConfigError(f"mandate file not found: {args.mandate}") from e
+    token = sign_mandate(payload, load_private_key(Path(args.key)), args.kid)
+    Path(args.out).write_text(token + "\n", encoding="ascii")
+    print(f"wrote {args.out}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="pix-agent-guard", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (("serve", "serve the guarded tools over stdio"), ("lock", "pin classified tools")):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--config", default="guard.toml", help="path to the TOML config (default: guard.toml)")
+    p = sub.add_parser("keygen", help="create an Ed25519 key pair for signing mandates")
+    p.add_argument("--kid", required=True, help="key id, as it will appear under [mandate.keys]")
+    p.add_argument("--out", required=True, help="where to write the private key (refuses to overwrite)")
+    p = sub.add_parser("sign", help="validate and sign a mandate JSON file")
+    p.add_argument("mandate", help="the mandate as JSON")
+    p.add_argument("--key", required=True, help="the issuer's private key file")
+    p.add_argument("--kid", required=True, help="key id the guard knows this key by")
+    p.add_argument("--out", required=True, help="where to write the signed mandate (JWS)")
     args = parser.parse_args(argv)
 
     # stdout carries the MCP protocol in `serve`; every log line goes to stderr.
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(name)s %(message)s")
     try:
-        config = load_config(args.config)
-        anyio.run(serve if args.command == "serve" else lock, config)
+        if args.command == "keygen":
+            keygen(args)
+        elif args.command == "sign":
+            sign(args)
+        else:
+            config = load_config(args.config)
+            anyio.run(serve if args.command == "serve" else lock, config)
     except (ConfigError, FileNotFoundError, BaseExceptionGroup) as e:
         error = find_startup_error(e)
         if error is None:
