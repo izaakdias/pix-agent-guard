@@ -173,6 +173,96 @@ virada de mês, chamada recusada que ainda consome orçamento. O Hypothesis gera
 chamadas ao longo de 40 dias, com limites aleatórios e valores inválidos, e confere os dois sentidos:
 nenhum limite é ultrapassado, e nenhuma chamada que cabe é recusada.
 
+## Marco 3: o ledger de gastos
+
+### O que mudou em relação ao Marco 2
+
+No M2 o orçamento ficava na memória do guard: um reinício dava ao agente um dia novo, e dois processos
+do guard tinham cada um o seu orçamento. O M3 leva isso para o Postgres, atrás de uma interface
+`Ledger` pequena com duas implementações (memória e Postgres) que passam pelos mesmos testes de
+contrato.
+
+### Por que advisory lock, e não SELECT ... FOR UPDATE ou SERIALIZABLE?
+
+A checagem lê "quanto este agente gastou hoje" e depois insere uma linha. Dois guards fazendo isso ao
+mesmo tempo não podem ver os dois R$ 40,00 gastos e os dois somar R$ 10,00 num limite de R$ 50,00.
+
+- **Lock de linha** trava linhas que existem. Antes da primeira chamada do dia não existe linha, então
+  duas primeiras chamadas não travam nada e as duas passam. É o problema do fantasma.
+- **SERIALIZABLE** pegaria isso, mas abortando uma das transações, que precisa ser repetida; é correto,
+  com mais partes móveis.
+- **`pg_advisory_xact_lock(hashtext(agente), hashtext(ferramenta))`** serializa exatamente as chamadas
+  que dividem um orçamento, em qualquer processo, e é liberado quando a transação termina. Agentes
+  diferentes só esperam um pelo outro se os nomes tiverem o mesmo hash, e aí só esperam: nunca dão
+  resposta errada.
+
+**Encontrado pelo CI:** a primeira versão montava uma única chave como `agente + "\x00" + ferramenta`.
+Texto no Postgres não aceita o byte NUL, então todos os testes de Postgres falharam. A forma do lock
+com dois inteiros não precisa de separador, então nenhuma escolha de nomes faz dois pares diferentes
+colidirem por construção.
+
+A criação da tabela também usa um advisory lock fixo: dois guards iniciando juntos disputariam o
+`CREATE TABLE IF NOT EXISTS`, que pode falhar com erro de tipo duplicado. Um teste inicia quatro de uma
+vez.
+
+### Por que um pool, e não uma conexão só?
+
+Numa única conexão assíncrona, duas tarefas que abrem transação não ganham duas transações: a segunda
+vira um savepoint dentro da primeira, e o lock deixa de separá-las. Cada reserva pega a própria
+conexão de um pool.
+
+### Os estados, e por que "unknown" conta
+
+`reserved` (antes da chamada) → `committed` (o upstream respondeu) ou `unknown` (devolveu erro, ou a
+chamada quebrou). Tudo menos `released` conta no orçamento. Um erro da ferramenta não prova que o
+dinheiro não saiu: o woovi-mcp-server transforma um timeout HTTP em erro da ferramenta, mas a Woovi
+pode ter criado o reembolso. Contar de menos deixa o agente passar do mandato; contar de mais só faz
+ele parar antes.
+
+### Conciliação: devolver orçamento só com prova
+
+`pix-agent-guard reconcile` pega entradas que ficaram `unknown` (ou `reserved`, se um guard morreu no
+meio da chamada) por mais de `min_age_minutes` e procura cada uma no upstream pela chave de
+idempotência:
+
+- a consulta encontra → `committed`;
+- a consulta falha com o erro de "não encontrado" configurado (`WooviNotFoundError`) → `released`;
+- qualquer outra resposta (timeout, 500) → fica como está, para a próxima execução.
+
+Só "não encontrado" libera, e só depois de um tempo, para que um reembolso ainda em processamento não
+seja confundido com um que nunca aconteceu. A consulta passa pelas mesmas checagens do guard que a
+chamada de um agente: precisa ser uma ferramenta `read` fixada no lock.
+
+### Chaves de idempotência: uma chave, uma chamada
+
+O guard preenche o argumento de idempotência do upstream (`correlation_id`) com `pag-<uuid>` quando o
+agente não informa. Assim todo reembolso tem um nome que a Woovi também conhece, e é por ele que a
+conciliação procura.
+
+Uma chave já usada é recusada, mesmo numa repetição honesta. Repetir com a mesma chave só é seguro se o
+upstream deduplicar, e o guard não tem como saber. **A API fake do woovi-mcp-server não deduplica**: o
+mesmo `correlationID` criou dois reembolsos num teste feito durante este marco. Se o guard repassasse
+repetições, o dinheiro poderia sair duas vezes com o orçamento contando uma. Então recuperar um
+resultado desconhecido é trabalho da conciliação, não do agente.
+
+### Por que o ledger guarda um hash do alvo
+
+O ledger é um lugar melhor para valores do que uma linha de log, mas ainda é uma cópia de dados de
+pagamento. Para reembolsos o alvo é um id de cobrança, mas numa ferramenta de pagamento seria uma chave
+Pix, que é dado pessoal. Um SHA-256 basta para responder "quanto foi para este alvo" sem guardá-lo.
+
+### Por que ledger fora do ar vira recusa?
+
+Sem o ledger o guard não sabe o que foi gasto, então não consegue conferir limite. Chamadas
+`money_out` são recusadas com "the spend ledger is unavailable"; as ferramentas de leitura continuam
+funcionando. A linha de auditoria registra só o tipo do erro: uma mensagem de erro do banco pode
+conter a string de conexão.
+
+### Por que a URL do banco vem de uma variável de ambiente
+
+A configuração nomeia a variável (`url_env`), nunca a URL, que costuma ter senha. Uma configuração com
+a chave `url` é recusada como chave desconhecida, para que o segredo não acabe num arquivo commitado.
+
 ## Perguntas para estar pronto
 
 **"O que impede o modelo de chamar o upstream direto?"** O agente não tem conexão nem credencial para
@@ -206,3 +296,13 @@ antiga, o que também invalida todo mandato que ela assinou.
 
 **"E se o agente dividir um reembolso grande em vários pequenos?"** É para isso que existem os limites
 diário, mensal e de chamadas por dia: só o limite por chamada não impediria.
+
+**"Como você prova que dois processos não gastam além do limite?"** Um teste no CI inicia dois
+processos reais do guard via stdio contra um único Postgres, dispara 20 reembolsos de R$ 10,00
+divididos entre eles e espera exatamente 5 sucessos com limite diário de R$ 50,00; depois um terceiro
+guard, iniciado com os dois já parados, precisa recusar o próximo reembolso. Um teste de nível mais
+baixo roda 50 reservas por dois pools de conexão.
+
+**"E se o agente tomar timeout e tentar de novo?"** A repetição é recusada se reusar a chave. A
+primeira chamada fica `unknown`, contada; o `reconcile` depois encontra o reembolso (committed) ou
+prova que ele não existe (released). O agente é orientado a conferir o resultado, não a repetir.

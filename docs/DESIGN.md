@@ -170,6 +170,90 @@ midnight, month boundaries, a refused call that still uses budget. Hypothesis ge
 up to 60 calls over 40 days, with random limits and invalid amounts, and checks both directions: no
 limit is ever exceeded, and no call that fits is refused.
 
+## Milestone 3: the spend ledger
+
+### What changed from milestone 2
+
+In M2 the budget lived in the guard's memory: a restart gave the agent a fresh day, and two guard
+processes each had their own budget. M3 moves it to Postgres, behind a small `Ledger` interface with
+two implementations (memory and Postgres) that run the same contract tests.
+
+### Why an advisory lock, and not SELECT ... FOR UPDATE or SERIALIZABLE?
+
+The check reads "how much did this agent spend today" and then inserts a row. Two guards doing that at
+once must not both see R$ 40,00 spent and both add R$ 10,00 to a R$ 50,00 limit.
+
+- **Row locks** lock rows that exist. Before the agent's first call of the day there is no row, so two
+  first calls lock nothing and both pass. That is the phantom problem.
+- **SERIALIZABLE** would catch it, but by aborting one transaction, which then has to be retried; it is
+  correct, with more moving parts.
+- **`pg_advisory_xact_lock(hashtext(agent), hashtext(tool))`** serializes exactly the calls that share a
+  budget, in every process, and is released when the transaction ends. Different agents never wait for
+  each other unless their names hash alike, and then they only wait: never a wrong answer.
+
+**Found by CI:** the first version built one lock key as `agent + "\x00" + tool`. Postgres text cannot
+hold a NUL byte, so every Postgres test failed. The two-integer form of the lock needs no separator at
+all, so no choice of names can make two different pairs collide by construction.
+
+Creating the table uses a fixed advisory lock too: two guards starting together would otherwise race
+on `CREATE TABLE IF NOT EXISTS`, which can fail with a duplicate-type error. A test starts four at once.
+
+### Why a pool, and not one connection?
+
+On a single async connection, two tasks that each open a transaction do not get two transactions: the
+second becomes a savepoint inside the first, and the lock no longer separates them. Each reservation
+takes its own connection from a pool.
+
+### The states, and why "unknown" counts
+
+`reserved` (before the call) → `committed` (the upstream answered) or `unknown` (it returned an error,
+or the call broke). Everything except `released` counts against the budget. A tool error does not
+prove that no money moved: woovi-mcp-server turns an HTTP timeout into a tool error, but Woovi may
+have created the refund. Under-counting lets an agent spend past its mandate; over-counting only stops
+it early.
+
+### Reconcile: giving budget back only on proof
+
+`pix-agent-guard reconcile` takes entries left `unknown` (or `reserved`, if a guard died mid-call) for
+longer than `min_age_minutes`, and looks each one up upstream by its idempotency key:
+
+- the lookup finds it → `committed`;
+- the lookup fails with the configured not-found error (`WooviNotFoundError`) → `released`;
+- any other answer (a timeout, a 500) → left as it is, for the next run.
+
+Only "not found" releases, and only after a delay, so a refund that is still being processed is not
+mistaken for one that never happened. The lookup goes through the same guard checks as an agent's
+call: it must be a locked `read` tool.
+
+### Idempotency keys: one key, one call
+
+The guard fills in the upstream's idempotency argument (`correlation_id`) with `pag-<uuid>` when the
+agent leaves it out. That gives every refund a name Woovi also knows, which is what reconcile looks up.
+
+A key that was already used is refused, even for an honest retry. Retrying with the same key is only
+safe if the upstream deduplicates, and the guard cannot know that. **woovi-mcp-server's fake API does
+not**: the same `correlationID` created two refunds when tried during this milestone. If the guard
+forwarded retries, money could move twice while the budget counted it once. So recovery from an
+unknown outcome is reconcile's job, not the agent's.
+
+### Why the ledger stores a hash of the target
+
+The ledger is a better place for amounts than a log line, but it is still a copy of payment data.
+For refunds the target is a charge id, but for a payout tool it would be a Pix key, which is personal
+data. A SHA-256 is enough to answer "how much went to this target" without storing it.
+
+### Why is a ledger outage a refusal?
+
+Without the ledger the guard cannot know what was spent, so it cannot check a limit. `money_out`
+calls are refused with "the spend ledger is unavailable"; read tools keep working. The audit line has
+the error's type only: a database error message can include the connection string.
+
+### Why the database URL comes from an environment variable
+
+The config names the variable (`url_env`), never the URL, which usually holds a password. A config
+with a `url` key is refused as an unknown key, so the secret cannot end up in a file that gets
+committed.
+
 ## Questions to be ready for
 
 **"What stops the model from just calling the upstream directly?"** The agent has no connection to it
@@ -202,3 +286,12 @@ old key, which also invalidates every mandate it signed.
 
 **"What if the agent splits one big refund into many small ones?"** That is what the daily, monthly
 and calls-per-day limits are for: the per-call limit alone would not stop it.
+
+**"How do you prove two processes can't overspend?"** A CI test starts two real guard processes over
+stdio against one Postgres, fires 20 refunds of R$ 10,00 split between them, and expects exactly 5
+successes under a R$ 50,00 daily limit; then a third guard, started after both stopped, must refuse
+the next refund. A lower-level test runs 50 reservations through two connection pools.
+
+**"What if the agent times out and retries?"** The retry is refused if it reuses the key. The first
+call stays `unknown`, counted; `reconcile` later finds the refund (committed) or proves it absent
+(released). The agent is told to check the outcome, not to repeat the call.

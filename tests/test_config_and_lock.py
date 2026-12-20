@@ -163,3 +163,48 @@ def test_mandate_mode_config():
 def test_invalid_mandate_mode_configs(data, message):
     with pytest.raises(ConfigError, match=message):
         parse_config(data)
+
+
+RECONCILE = {"create_refund": {"lookup_tool": "get_balance", "key_arg": "id", "not_found": "NotFound"}}
+KEYED_ARGS = {"create_refund": {"amount": "value_cents", "target": "charge_id", "idempotency_key": "correlation_id"}}
+
+
+def test_ledger_and_reconcile_config():
+    config = parse_config(mandate_mode(ledger={"url_env": "PG_URL"}, money_out_args=KEYED_ARGS, reconcile=RECONCILE))
+    assert config.ledger_url_env == "PG_URL"
+    assert config.reconcile["create_refund"].min_age_minutes == 10
+    assert config.money_args["create_refund"].idempotency_key == "correlation_id"
+    assert parse_config(MANDATE_MODE).ledger_url_env is None  # memory by default
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (mandate_mode(ledger={"url": "postgres://u:p@db/x"}), "unknown key"),  # the URL itself never goes here
+        (mandate_mode(ledger={"url_env": ""}), "ledger.url_env"),
+        (mandate_mode(reconcile=RECONCILE), "needs money_out_args.create_refund.idempotency_key"),
+        (
+            mandate_mode(
+                money_out_args=KEYED_ARGS,
+                reconcile={"create_refund": {**RECONCILE["create_refund"], "lookup_tool": "create_refund"}},
+            ),
+            "must be classified as read",
+        ),
+        (
+            mandate_mode(money_out_args=KEYED_ARGS, reconcile={"get_balance": RECONCILE["create_refund"]}),
+            "not a money_out tool",
+        ),
+        (
+            mandate_mode(
+                money_out_args=KEYED_ARGS,
+                reconcile={"create_refund": {**RECONCILE["create_refund"], "min_age_minutes": 0}},
+            ),
+            "min_age_minutes",
+        ),
+        ({**BASE, "ledger": {"url_env": "PG_URL"}}, 'no effect while policy.money_out = "deny"'),
+        ({**BASE, "reconcile": RECONCILE}, 'no effect while policy.money_out = "deny"'),
+    ],
+)
+def test_invalid_ledger_and_reconcile_configs(data, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_config(data)

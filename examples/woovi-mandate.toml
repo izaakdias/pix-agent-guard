@@ -40,7 +40,21 @@ revoked = []                       # mandate ids to refuse even when signed and 
 [mandate.keys]
 demo-issuer = "uDCMF5ZGBNnx6Ap7W8AbxpBeQvtdl-TXKvDPwA_mxKA"
 
-# Which argument of each money_out tool is the amount in centavos, and which names what it acts on.
+# Where spending is counted. Without [ledger] it is counted in memory and forgotten on restart.
+# With it, in Postgres: limits then hold across restarts and across guard processes.
+# [ledger]
+# url_env = "PIX_GUARD_DATABASE_URL"   # the variable's name; the URL (and its password) stays out of this file
+
+# Which argument of each money_out tool is the amount in centavos, which names what it acts on, and
+# which one the upstream uses as an idempotency key (the guard fills it in, and allows each key once).
 [money_out_args.create_refund]
 amount = "value_cents"
 target = "charge_id"
+idempotency_key = "correlation_id"
+
+# How `pix-agent-guard reconcile` finds out whether a refund with an unknown outcome happened.
+[reconcile.create_refund]
+lookup_tool = "get_refund"
+key_arg = "refund_id"
+not_found = "WooviNotFoundError"   # only this error proves the refund does not exist
+min_age_minutes = 10

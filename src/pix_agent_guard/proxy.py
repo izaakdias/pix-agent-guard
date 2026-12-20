@@ -19,6 +19,7 @@ from mcp.server.lowlevel import Server
 from . import __version__
 from .config import GuardConfig
 from .guard import Guard
+from .ledger import Ledger
 from .lock import read_lock
 from .mandate import load_mandate, public_key_from_text
 
@@ -57,16 +58,17 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-async def build_guard(config: GuardConfig, upstream: Client) -> Guard:
+async def build_guard(config: GuardConfig, upstream: Client, ledger: Ledger | None = None) -> Guard:
     mandate = None
     if config.mandate is not None:
         keys = {kid: public_key_from_text(pub, f"mandate.keys.{kid}") for kid, pub in config.mandate.keys.items()}
         mandate = load_mandate(config.mandate.path, keys)
-    guard = Guard(config, read_lock(config.lock_path), await list_all_tools(upstream), mandate)
+    guard = Guard(config, read_lock(config.lock_path), await list_all_tools(upstream), mandate, ledger)
     startup: dict[str, Any] = {
         "exposed": {name: cls.label for name, (_, cls) in sorted(guard.exposed.items())},
         "blocked": dict(sorted(guard.blocked.items())),
         "money_out": config.money_out,
+        "ledger": guard.ledger.kind,
     }
     if mandate is not None:
         startup["mandate"] = {
@@ -88,7 +90,14 @@ def build_proxy(guard: Guard, upstream: Client, *, clock: Callable[[], datetime]
     async def on_call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
         # One copy is both checked and forwarded, so nothing can change between the decision and the call.
         arguments = dict(params.arguments or {})
-        decision = guard.decide(params.name, arguments, clock())
+        try:
+            decision = await guard.decide(params.name, arguments, clock())
+        except Exception as e:
+            # Most likely the ledger database is down. Without it the budget cannot be checked, so the
+            # call is refused (fail closed), and the error's type is logged, never its message, which
+            # may carry a connection string.
+            audit("ledger_error", tool=params.name, error=type(e).__name__)
+            return blocked_result("the spend ledger is unavailable, so no money-moving call can be checked")
         audit(
             "decision",
             tool=params.name,
@@ -96,17 +105,33 @@ def build_proxy(guard: Guard, upstream: Client, *, clock: Callable[[], datetime]
             allowed=decision.allowed,
             reason=decision.reason,
             mandate_id=decision.mandate_id,
+            entry_id=decision.entry_id,
             arg_keys=sorted(arguments),
         )
         if not decision.allowed:
             return blocked_result(decision.reason)
         try:
-            return await upstream.call_tool(params.name, arguments)
+            result = await upstream.call_tool(params.name, arguments)
         except MCPError as e:
-            audit("upstream_error", tool=params.name, code=e.code)
+            await settle(decision.entry_id, "unknown")
+            audit("upstream_error", tool=params.name, code=e.code, entry_id=decision.entry_id)
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=f"upstream error: {e.message}")], is_error=True
             )
+        except BaseException:
+            # Cancelled or the connection broke: the call may or may not have reached the payment API.
+            await settle(decision.entry_id, "unknown")
+            raise
+        # A tool error may still have moved money (a timeout after the refund was created), so it
+        # stays counted until `reconcile` proves otherwise.
+        await settle(decision.entry_id, "unknown" if result.is_error else "committed")
+        return result
+
+    async def settle(entry_id: int | None, state: Any) -> None:
+        if entry_id is None:
+            return
+        await guard.ledger.settle(entry_id, state)
+        audit("settled", entry_id=entry_id, state=state)
 
     return Server(
         "pix-agent-guard",

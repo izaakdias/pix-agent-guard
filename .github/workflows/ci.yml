@@ -10,6 +10,19 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      # The durable ledger's tests (parallel guards, restarts, reconcile) run against a real Postgres.
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: guard
+          POSTGRES_PASSWORD: guard
+          POSTGRES_DB: guard
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U guard" --health-interval 2s --health-timeout 5s --health-retries 15
+    env:
+      PIX_GUARD_TEST_DATABASE_URL: postgresql://guard:guard@localhost:5432/guard
     strategy:
       fail-fast: false
       matrix:
@@ -24,4 +37,4 @@ jobs:
       - run: ruff check . && ruff format --check .
       # Includes the stdio end-to-end test (agent -> pix-agent-guard -> woovi-mcp --demo) and the check
       # that the committed example lock still matches the pinned upstream.
-      - run: pytest -q
+      - run: pytest -q -rs  # -rs lists skipped tests, so a missing database cannot go unnoticed

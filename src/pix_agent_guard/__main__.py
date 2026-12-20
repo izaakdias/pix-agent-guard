@@ -2,6 +2,7 @@
 
 pix-agent-guard lock   --config guard.toml   # pin the reviewed definition of each classified tool
 pix-agent-guard serve  --config guard.toml   # serve the guarded tools over stdio
+pix-agent-guard reconcile --config guard.toml   # settle money_out calls whose outcome is unknown
 pix-agent-guard keygen --kid ops-2026 --out ops-2026.key          # issuer key pair (keep the .key away from agents)
 pix-agent-guard sign   --key ops-2026.key --kid ops-2026 mandate.json --out agent.mandate.jws
 """
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import logging
 import os
 import sys
@@ -21,9 +23,11 @@ from mcp.server.stdio import stdio_server
 
 from .config import ConfigError, GuardConfig, find_startup_error, load_config
 from .guard import Guard
+from .ledger import open_ledger
 from .lock import fingerprint, write_lock
 from .mandate import generate_key, load_private_key, public_key_text, sign_mandate
-from .proxy import build_guard, build_proxy, list_all_tools
+from .proxy import build_guard, build_proxy, list_all_tools, utc_now
+from .reconcile import reconcile
 
 
 def upstream_target(config: GuardConfig) -> StdioServerParameters | str:
@@ -55,11 +59,32 @@ async def lock(config: GuardConfig) -> None:
 
 
 async def serve(config: GuardConfig) -> None:
-    async with Client(upstream_target(config)) as upstream:
-        guard = await build_guard(config, upstream)
-        server = build_proxy(guard, upstream)
-        async with stdio_server() as (read, write):
-            await server.run(read, write, server.create_initialization_options())
+    ledger = await open_ledger(config)
+    try:
+        async with Client(upstream_target(config)) as upstream:
+            guard = await build_guard(config, upstream, ledger)
+            server = build_proxy(guard, upstream)
+            async with stdio_server() as (read, write):
+                await server.run(read, write, server.create_initialization_options())
+    finally:
+        await ledger.aclose()
+
+
+async def reconcile_cmd(config: GuardConfig) -> None:
+    if config.ledger_url_env is None:
+        raise ConfigError("reconcile needs a [ledger]: an in-memory ledger is gone when the guard stops")
+    if not config.reconcile:
+        raise ConfigError("no [reconcile.<tool>] table: nothing says how to look calls up")
+    ledger = await open_ledger(config)
+    try:
+        async with Client(upstream_target(config)) as upstream:
+            guard = await build_guard(config, upstream, ledger)
+            outcomes = await reconcile(guard, upstream, utc_now())
+    finally:
+        await ledger.aclose()
+    for o in outcomes:
+        print(json.dumps(o.__dict__, sort_keys=True))
+    print(f"reconciled {sum(o.after != o.before for o in outcomes)} of {len(outcomes)} open entries", file=sys.stderr)
 
 
 def keygen(args: argparse.Namespace) -> None:
@@ -85,7 +110,11 @@ def sign(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="pix-agent-guard", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, help_text in (("serve", "serve the guarded tools over stdio"), ("lock", "pin classified tools")):
+    for name, help_text in (
+        ("serve", "serve the guarded tools over stdio"),
+        ("lock", "pin classified tools"),
+        ("reconcile", "settle money_out calls whose outcome is unknown"),
+    ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--config", default="guard.toml", help="path to the TOML config (default: guard.toml)")
     p = sub.add_parser("keygen", help="create an Ed25519 key pair for signing mandates")
@@ -107,7 +136,8 @@ def main(argv: list[str] | None = None) -> None:
             sign(args)
         else:
             config = load_config(args.config)
-            anyio.run(serve if args.command == "serve" else lock, config)
+            commands = {"serve": serve, "lock": lock, "reconcile": reconcile_cmd}
+            anyio.run(commands[args.command], config)
     except (ConfigError, FileNotFoundError, BaseExceptionGroup) as e:
         error = find_startup_error(e)
         if error is None:

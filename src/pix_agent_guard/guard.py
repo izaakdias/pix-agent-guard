@@ -6,7 +6,7 @@ This module does no I/O, so every rule can be tested without a server.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -14,9 +14,10 @@ from typing import Any
 import mcp_types as types
 
 from .config import ConfigError, GuardConfig, ToolClass
+from .ledger import Ledger, MemoryLedger
 from .lock import fingerprint
 from .mandate import Mandate
-from .policy import MandatePolicy
+from .policy import MandatePolicy, Verdict, check_budget
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Decision:
     reason: str
     tool_class: ToolClass | None = None
     mandate_id: str | None = None
+    entry_id: int | None = None  # the ledger entry to settle once the upstream answers
 
 
 def claimed_class(tool: types.Tool) -> ToolClass | None:
@@ -43,6 +45,10 @@ def claimed_class(tool: types.Tool) -> ToolClass | None:
     return ToolClass.MONEY_OUT
 
 
+def _properties(tool: types.Tool) -> Mapping[str, Any]:
+    return (tool.input_schema or {}).get("properties", {})
+
+
 class Guard:
     """Built once from the upstream's tool listing at startup."""
 
@@ -52,8 +58,10 @@ class Guard:
         lock: dict[str, str],
         upstream_tools: Iterable[types.Tool],
         mandate: Mandate | None = None,
+        ledger: Ledger | None = None,
     ) -> None:
         self.config = config
+        self.ledger: Ledger = ledger or MemoryLedger()
         listed = {t.name: t for t in upstream_tools}
 
         missing = sorted(set(config.tools) - set(listed))
@@ -113,17 +121,20 @@ class Guard:
                 raise ConfigError(f"the mandate limits targets of {tool!r}, but [money_out_args.{tool}] names none")
         for tool, args in self.config.money_args.items():
             # The lock pins the schema, but this catches a config that names the wrong argument.
-            properties = (listed[tool].input_schema or {}).get("properties", {})
-            for arg in filter(None, (args.amount, args.target)):
-                if arg not in properties:
+            for arg in filter(None, (args.amount, args.target, args.idempotency_key)):
+                if arg not in _properties(listed[tool]):
                     raise ConfigError(f"[money_out_args.{tool}] names {arg!r}, which {tool!r} does not take")
+        for tool, rec in self.config.reconcile.items():
+            if rec.key_arg not in _properties(listed[rec.lookup_tool]):
+                raise ConfigError(f"[reconcile.{tool}] names {rec.key_arg!r}, which {rec.lookup_tool!r} does not take")
 
     def tools(self) -> list[types.Tool]:
         return [tool for tool, _ in self.exposed.values()]
 
-    def decide(self, name: str, arguments: Mapping[str, Any], now: datetime) -> Decision:
-        """Decide one call. For a money_out tool that is allowed, the spend is recorded as part of
-        the decision, so the caller must forward the call (with these exact arguments) or nothing."""
+    async def decide(self, name: str, arguments: MutableMapping[str, Any], now: datetime) -> Decision:
+        """Decide one call. For a money_out tool that is allowed, a ledger entry is reserved as part
+        of the decision (and an idempotency key may be added to `arguments`), so the caller must
+        forward the call with these exact arguments and then settle the entry."""
         if name in self.blocked:
             return Decision(False, self.blocked[name])
         if name not in self.exposed:
@@ -133,5 +144,13 @@ class Guard:
             return Decision(True, f"{cls.label} tool", cls)
         if self.policy is None:
             return Decision(False, "the tool moves money and no mandate allows this agent to use it", cls)
-        verdict = self.policy.authorize(name, arguments, now)
-        return Decision(verdict.allowed, verdict.reason, cls, self.policy.mandate.mandate_id)
+        mandate_id = self.policy.mandate.mandate_id
+        request = self.policy.precheck(name, arguments, now)
+        if isinstance(request, Verdict):
+            return Decision(False, request.reason, cls, mandate_id)
+        reservation = await self.ledger.reserve(
+            request, lambda usage: check_budget(request.rule, request.amount, usage)
+        )
+        verdict = reservation.verdict
+        reason = f"within mandate {mandate_id}" if verdict.allowed else verdict.reason
+        return Decision(verdict.allowed, reason, cls, mandate_id, reservation.entry_id)

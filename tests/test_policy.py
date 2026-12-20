@@ -9,15 +9,29 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from pix_agent_guard.config import MoneyArgs
-from pix_agent_guard.policy import MandatePolicy
+from pix_agent_guard.ledger import MemoryLedger
+from pix_agent_guard.policy import GENERATED_KEY_PREFIX, MandatePolicy, Verdict, check_budget
 
 from .conftest import NOON_ISH, make_mandate
 
 ARGS = {"create_refund": MoneyArgs(amount="value_cents", target="charge_id")}
 
 
-def policy(revoked=frozenset(), **rule) -> MandatePolicy:
-    return MandatePolicy(make_mandate(**rule), ARGS, revoked)
+class Checked:
+    """precheck, then the budget check and the record in the in-memory ledger: what Guard.decide does."""
+
+    def __init__(self, policy: MandatePolicy) -> None:
+        self.policy, self.mandate, self.ledger = policy, policy.mandate, MemoryLedger()
+
+    def authorize(self, tool, arguments, now) -> Verdict:
+        request = self.policy.precheck(tool, arguments, now)
+        if isinstance(request, Verdict):
+            return request
+        return self.ledger.reserve_now(request, lambda u: check_budget(request.rule, request.amount, u)).verdict
+
+
+def policy(revoked=frozenset(), args=ARGS, **rule) -> Checked:
+    return Checked(MandatePolicy(make_mandate(**rule), args, revoked))
 
 
 def refund(cents, charge="order-1001"):
@@ -94,6 +108,38 @@ def test_month_limit_spans_days():
 def test_calls_per_day_limit():
     p = policy(max_calls_per_day=2)
     assert [p.authorize("create_refund", refund(100), NOON_ISH).allowed for _ in range(3)] == [True, True, False]
+
+
+KEYED = {"create_refund": MoneyArgs(amount="value_cents", target="charge_id", idempotency_key="correlation_id")}
+
+
+def test_guard_fills_in_a_fresh_idempotency_key():
+    p = policy(args=KEYED)
+    first, second = refund(100), refund(100)
+    assert p.authorize("create_refund", first, NOON_ISH).allowed
+    assert p.authorize("create_refund", second, NOON_ISH).allowed
+    assert first["correlation_id"].startswith(GENERATED_KEY_PREFIX)
+    assert first["correlation_id"] != second["correlation_id"]
+
+
+def test_an_idempotency_key_is_used_once():
+    p = policy(args=KEYED)
+    assert p.authorize("create_refund", {**refund(100), "correlation_id": "r-1"}, NOON_ISH).allowed
+    verdict = p.authorize("create_refund", {**refund(100), "correlation_id": "r-1"}, NOON_ISH)
+    assert not verdict.allowed and "already used" in verdict.reason
+    assert p.ledger._usage("support-bot", "create_refund", NOON_ISH.date(), None).day_calls == 1
+
+
+@pytest.mark.parametrize("key", ["", 7, "x" * 65])
+def test_bad_idempotency_keys_are_refused(key):
+    verdict = policy(args=KEYED).authorize("create_refund", {**refund(100), "correlation_id": key}, NOON_ISH)
+    assert not verdict.allowed and "1 to 64 characters" in verdict.reason
+
+
+def test_target_is_stored_only_as_a_hash():
+    p = policy(args=KEYED)
+    request = p.policy.precheck("create_refund", refund(100, "order-77"), NOON_ISH)
+    assert "order-77" not in repr(request.target_hash) and len(request.target_hash) == 64
 
 
 # ------------------------------------------------------------------------------------- properties

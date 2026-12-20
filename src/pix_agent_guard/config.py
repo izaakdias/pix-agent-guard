@@ -60,6 +60,19 @@ class MoneyArgs:
 
     amount: str
     target: str | None = None
+    # The argument the upstream treats as an idempotency key. The guard fills it in when the agent
+    # leaves it out, and refuses a key that was already used.
+    idempotency_key: str | None = None
+
+
+@dataclass(frozen=True)
+class Reconcile:
+    """How to find out whether a money_out call whose outcome is unknown really happened."""
+
+    lookup_tool: str  # a read tool that finds the operation by its idempotency key
+    key_arg: str  # the lookup tool's argument for that key
+    not_found: str  # text in the lookup's error that proves the operation does not exist
+    min_age_minutes: int = 10  # leave recent entries alone: the call may still be in flight
 
 
 @dataclass(frozen=True)
@@ -78,13 +91,15 @@ class GuardConfig:
     money_out: str = "deny"
     mandate: MandateSettings | None = None
     money_args: dict[str, MoneyArgs] = field(default_factory=dict)
+    ledger_url_env: str | None = None  # None: spending is counted in memory
+    reconcile: dict[str, Reconcile] = field(default_factory=dict)
     source: Path | None = field(default=None, compare=False)
 
     def tools_of(self, cls: ToolClass) -> list[str]:
         return sorted(name for name, c in self.tools.items() if c is cls)
 
 
-_TOP_KEYS = {"upstream", "tools", "lock", "policy", "mandate", "money_out_args"}
+_TOP_KEYS = {"upstream", "tools", "lock", "policy", "mandate", "money_out_args", "ledger", "reconcile"}
 _UPSTREAM_KEYS = {"command", "args", "url", "env_passthrough"}
 _TOOLS_KEYS = {c.label for c in ToolClass}
 _MONEY_OUT_MODES = {"deny", "mandate"}
@@ -139,15 +154,21 @@ def parse_config(data: dict[str, Any], *, base_dir: Path = Path("."), source: Pa
     if money_out not in _MONEY_OUT_MODES:
         raise ConfigError(f"policy.money_out must be one of {sorted(_MONEY_OUT_MODES)}, got {money_out!r}")
 
-    mandate, money_args = None, {}
+    mandate, money_args, ledger_url_env, reconcile = None, {}, None, {}
     if money_out == "deny":
         # Settings that would do nothing are refused, so nobody believes limits apply when they don't.
-        for key in ("mandate", "money_out_args"):
+        for key in ("mandate", "money_out_args", "ledger", "reconcile"):
             if key in data:
                 raise ConfigError(f'[{key}] has no effect while policy.money_out = "deny"')
     else:
         mandate = _mandate_settings(_table(data, "mandate", required=True), base_dir)
         money_args = _money_args(_table(data, "money_out_args", required=True), tools)
+        ledger = _table(data, "ledger", required=False)
+        _no_unknown_keys("[ledger]", ledger, {"url_env"})
+        if ledger:
+            # The name of an environment variable, never the URL itself: it usually holds a password.
+            ledger_url_env = _str(ledger.get("url_env"), "ledger.url_env")
+        reconcile = _reconcile(_table(data, "reconcile", required=False), tools, money_args)
 
     return GuardConfig(
         upstream=upstream,
@@ -156,6 +177,8 @@ def parse_config(data: dict[str, Any], *, base_dir: Path = Path("."), source: Pa
         money_out=money_out,
         mandate=mandate,
         money_args=money_args,
+        ledger_url_env=ledger_url_env,
+        reconcile=reconcile,
         source=source,
     )
 
@@ -183,11 +206,12 @@ def _money_args(table: dict[str, Any], tools: dict[str, ToolClass]) -> dict[str,
             raise ConfigError(f"[money_out_args.{name}]: {name!r} is not classified as money_out")
         if not isinstance(spec, dict):
             raise ConfigError(f"[money_out_args.{name}] must be a table")
-        _no_unknown_keys(f"[money_out_args.{name}]", spec, {"amount", "target"})
-        target = spec.get("target")
+        _no_unknown_keys(f"[money_out_args.{name}]", spec, {"amount", "target", "idempotency_key"})
+        target, key = spec.get("target"), spec.get("idempotency_key")
         out[name] = MoneyArgs(
             amount=_str(spec.get("amount"), f"money_out_args.{name}.amount"),
             target=_str(target, f"money_out_args.{name}.target") if target is not None else None,
+            idempotency_key=_str(key, f"money_out_args.{name}.idempotency_key") if key is not None else None,
         )
     missing = sorted(money_out - set(out))
     if missing:
@@ -212,6 +236,35 @@ def _no_unknown_keys(where: str, table: dict[str, Any], allowed: set[str]) -> No
     unknown = sorted(set(table) - allowed)
     if unknown:
         raise ConfigError(f"unknown key(s) in {where}: {', '.join(unknown)}")
+
+
+def _reconcile(
+    table: dict[str, Any], tools: dict[str, ToolClass], money_args: dict[str, MoneyArgs]
+) -> dict[str, Reconcile]:
+    out: dict[str, Reconcile] = {}
+    for name, spec in table.items():
+        where = f"[reconcile.{name}]"
+        if name not in money_args:
+            raise ConfigError(f"{where}: {name!r} is not a money_out tool with [money_out_args]")
+        if money_args[name].idempotency_key is None:
+            # Without a key the upstream also knows, there is nothing to look the call up by.
+            raise ConfigError(f"{where} needs money_out_args.{name}.idempotency_key")
+        if not isinstance(spec, dict):
+            raise ConfigError(f"{where} must be a table")
+        _no_unknown_keys(where, spec, {"lookup_tool", "key_arg", "not_found", "min_age_minutes"})
+        lookup = _str(spec.get("lookup_tool"), f"reconcile.{name}.lookup_tool")
+        if tools.get(lookup) is not ToolClass.READ:
+            raise ConfigError(f"{where}: lookup_tool {lookup!r} must be classified as read")
+        age = spec.get("min_age_minutes", 10)
+        if not isinstance(age, int) or isinstance(age, bool) or age < 1:
+            raise ConfigError(f"reconcile.{name}.min_age_minutes must be a positive integer")
+        out[name] = Reconcile(
+            lookup_tool=lookup,
+            key_arg=_str(spec.get("key_arg"), f"reconcile.{name}.key_arg"),
+            not_found=_str(spec.get("not_found"), f"reconcile.{name}.not_found"),
+            min_age_minutes=age,
+        )
+    return out
 
 
 def _path(value: Any, where: str, base_dir: Path) -> Path:

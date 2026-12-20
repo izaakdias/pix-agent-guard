@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
+import anyio
 from mcp import Client, StdioServerParameters
+
+from .conftest import DATABASE_URL, needs_postgres
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
 
@@ -32,9 +37,9 @@ def demo_config(tmp_path: Path, **replace: str) -> Path:
     return path
 
 
-def serve_params(config: Path) -> StdioServerParameters:
+def serve_params(config: Path, env: dict[str, str] | None = None) -> StdioServerParameters:
     args = ["-m", "pix_agent_guard", "serve", "--config", str(config)]
-    return StdioServerParameters(command=sys.executable, args=args)
+    return StdioServerParameters(command=sys.executable, args=args, env=env)
 
 
 async def test_lock_then_serve_over_stdio(tmp_path):
@@ -80,7 +85,9 @@ def test_missing_upstream_command_exits_with_code_2(tmp_path):
     assert "Traceback" not in result.stderr
 
 
-def write_mandate_setup(tmp_path: Path, *, agent_id: str = "support-bot") -> Path:
+def write_mandate_setup(
+    tmp_path: Path, *, agent_id: str = "support-bot", serve_as: str = "support-bot", ledger: bool = False
+) -> Path:
     """keygen + sign through the CLI, with a mandate valid around the real current time."""
     from datetime import UTC, datetime, timedelta
 
@@ -106,6 +113,12 @@ def write_mandate_setup(tmp_path: Path, *, agent_id: str = "support-bot") -> Pat
     text = text.replace('command = "woovi-mcp"', f'command = "{Path(sys.executable).parent / "woovi-mcp"}"')
     text = text.replace('path = "support-bot.mandate.jws"', 'path = "bot.mandate.jws"')
     text = text.replace('demo-issuer = "uDCMF5ZGBNnx6Ap7W8AbxpBeQvtdl-TXKvDPwA_mxKA"', key_line)
+    text = text.replace('agent_id = "support-bot"', f'agent_id = "{serve_as}"')
+    if ledger:
+        text = text.replace(
+            '# [ledger]\n# url_env = "PIX_GUARD_DATABASE_URL"', '[ledger]\nurl_env = "PIX_GUARD_DATABASE_URL"'
+        )
+        assert "\n[ledger]\n" in text
     shutil.copy(EXAMPLES / "woovi-demo.lock.json", tmp_path / "woovi-demo.lock.json")
     config = tmp_path / "guard.toml"
     config.write_text(text)
@@ -143,3 +156,94 @@ def test_sign_refuses_an_invalid_mandate(tmp_path):
     result = run_cli("sign", "m.json", "--key", "ops.key", "--kid", "ops", "--out", "m.jws", cwd=tmp_path)
     assert result.returncode == 2 and "duplicate key(s) in JSON: agent_id" in result.stderr
     assert not (tmp_path / "m.jws").exists()
+
+
+def pg_env() -> dict[str, str]:
+    return {"PIX_GUARD_DATABASE_URL": DATABASE_URL or "", "PATH": os.environ["PATH"]}
+
+
+@needs_postgres
+async def test_two_guard_processes_share_one_budget(tmp_path):
+    agent_id = f"bot-{uuid.uuid4().hex[:10]}"
+    config = write_mandate_setup(tmp_path, agent_id=agent_id, serve_as=agent_id, ledger=True)
+    results = []
+    async with Client(serve_params(config, pg_env())) as a, Client(serve_params(config, pg_env())) as b:
+
+        async def one(agent) -> None:
+            results.append(await agent.call_tool("create_refund", {"charge_id": "order-1001", "value_cents": 1000}))
+
+        async with anyio.create_task_group() as tg:
+            for i in range(20):
+                tg.start_soon(one, a if i % 2 else b)
+    assert sum(not r.is_error for r in results) == 5  # R$ 50,00 a day, R$ 10,00 each, across both processes
+
+    # And a third guard, started after the others stopped, still remembers today's spending.
+    async with Client(serve_params(config, pg_env())) as c:
+        later = await c.call_tool("create_refund", {"charge_id": "order-1001", "value_cents": 100})
+    assert later.is_error and ("daily limit" in later.content[0].text or "5 such calls" in later.content[0].text)
+
+
+@needs_postgres
+async def test_reconcile_command_releases_a_refund_woovi_never_made(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from pix_agent_guard.ledger import PostgresLedger
+    from pix_agent_guard.policy import SpendRequest, Verdict
+
+    from .conftest import make_mandate
+
+    agent_id = f"bot-{uuid.uuid4().hex[:10]}"
+    config = write_mandate_setup(tmp_path, agent_id=agent_id, serve_as=agent_id, ledger=True)
+    an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
+    ledger = await PostgresLedger.connect(DATABASE_URL)
+    try:
+        today = an_hour_ago.astimezone(make_mandate().timezone).date()
+        request = SpendRequest(
+            agent_id,
+            "m",
+            "create_refund",
+            2000,
+            "pag-lost",
+            None,
+            today,
+            today.replace(day=1),
+            an_hour_ago,
+            make_mandate().tools["create_refund"],
+        )
+        entry = await ledger.reserve(request, lambda usage: Verdict(True, ""))
+        await ledger.settle(entry.entry_id, "unknown")
+    finally:
+        await ledger.aclose()
+
+    result = subprocess.run(
+        [sys.executable, "-m", "pix_agent_guard", "reconcile", "--config", str(config)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, **pg_env()},
+    )
+    assert result.returncode == 0, result.stderr
+    outcome = json.loads(result.stdout.strip().splitlines()[-1])
+    assert (outcome["before"], outcome["after"]) == ("unknown", "released")
+    assert "reconciled 1 of 1" in result.stderr
+
+
+def test_reconcile_without_a_ledger_is_refused(tmp_path):
+    config = write_mandate_setup(tmp_path)
+    result = run_cli("reconcile", "--config", str(config), cwd=tmp_path)
+    assert result.returncode == 2 and "reconcile needs a [ledger]" in result.stderr
+
+
+def test_unset_ledger_url_stops_the_guard(tmp_path):
+    config = write_mandate_setup(tmp_path, ledger=True)
+    env = {k: v for k, v in os.environ.items() if k != "PIX_GUARD_DATABASE_URL"}
+    result = subprocess.run(
+        [sys.executable, "-m", "pix_agent_guard", "serve", "--config", str(config)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+    )
+    assert result.returncode == 2 and "$PIX_GUARD_DATABASE_URL, which is not set" in result.stderr

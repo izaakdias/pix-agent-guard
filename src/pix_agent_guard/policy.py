@@ -1,22 +1,26 @@
-"""Mandate enforcement for one money_out call: may it go through, given what was already spent?
+"""Mandate enforcement for one money_out call, in two parts.
 
-`MandatePolicy.authorize` checks and records in one synchronous step. The proxy runs on one asyncio
-event loop, and there is no `await` between the check and the record, so two calls cannot both see
-the same remaining budget. That holds for one process only; the Postgres ledger (milestone 3) gives
-the same guarantee across processes and restarts.
+`MandatePolicy.precheck` looks only at the call and the mandate: validity, amount, target, and the
+idempotency key. It needs no state. `check_budget` compares the amount with what was already spent;
+the ledger runs it while it holds the lock for this agent and tool, so the check and the record are
+one step (see ledger.py).
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Mapping
+import hashlib
+import uuid
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from fnmatch import fnmatchcase
 from typing import Any
 
 from .config import MoneyArgs
-from .mandate import Mandate
+from .mandate import Mandate, ToolRule
+
+GENERATED_KEY_PREFIX = "pag-"  # keys the guard generates; easy to find in the upstream's records
+MAX_KEY_LENGTH = 64
 
 
 @dataclass(frozen=True)
@@ -25,23 +29,27 @@ class Verdict:
     reason: str
 
 
-class SpendTracker:
-    """What this guard process has let through, per tool, local day and local month.
+@dataclass(frozen=True)
+class Usage:
+    """What was already counted against an agent's budget for one tool."""
 
-    It counts every call the guard forwarded, not only those the upstream confirmed: a refund that
-    timed out may still have happened. Counting too much is safe; counting too little is not.
-    In memory, so it starts from zero when the guard restarts (fixed by the ledger in milestone 3).
-    """
+    day_cents: int = 0
+    day_calls: int = 0
+    month_cents: int = 0
 
-    def __init__(self) -> None:
-        self.day_cents: dict[tuple[str, date], int] = defaultdict(int)
-        self.day_calls: dict[tuple[str, date], int] = defaultdict(int)
-        self.month_cents: dict[tuple[str, int, int], int] = defaultdict(int)
 
-    def record(self, tool: str, local: datetime, amount: int) -> None:
-        self.day_cents[tool, local.date()] += amount
-        self.day_calls[tool, local.date()] += 1
-        self.month_cents[tool, local.year, local.month] += amount
+@dataclass(frozen=True)
+class SpendRequest:
+    agent_id: str
+    mandate_id: str
+    tool: str
+    amount: int
+    key: str  # idempotency key: one key, one forwarded call
+    target_hash: str | None  # a hash, not the target: for some tools the target is a Pix key (personal data)
+    local_day: date
+    local_month: date  # first day of the month, in the mandate's timezone
+    at: datetime
+    rule: ToolRule
 
 
 class MandatePolicy:
@@ -51,17 +59,10 @@ class MandatePolicy:
         self.mandate = mandate
         self.money_args = money_args
         self.revoked = revoked or frozenset()
-        self.spent = SpendTracker()
 
-    def authorize(self, tool: str, arguments: Mapping[str, Any], now: datetime) -> Verdict:
-        verdict = self.evaluate(tool, arguments, now)
-        if verdict.allowed:
-            local = now.astimezone(self.mandate.timezone)
-            self.spent.record(tool, local, arguments[self.money_args[tool].amount])
-        return verdict
-
-    def evaluate(self, tool: str, arguments: Mapping[str, Any], now: datetime) -> Verdict:
-        """Pure check, no recording. The order puts the cheapest, least revealing reasons first."""
+    def precheck(self, tool: str, arguments: MutableMapping[str, Any], now: datetime) -> Verdict | SpendRequest:
+        """Check what needs no state. May add an idempotency key to `arguments`, which are then the
+        arguments that must be forwarded."""
         m = self.mandate
         if m.mandate_id in self.revoked:
             return Verdict(False, f"mandate {m.mandate_id} was revoked")
@@ -81,27 +82,48 @@ class MandatePolicy:
         if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
             return Verdict(False, f"pass `{args.amount}` explicitly, as a positive integer number of centavos")
         if amount > rule.max_per_call_cents:
-            return Verdict(False, f"the amount is above this agent's limit per call ({_brl(rule.max_per_call_cents)})")
+            return Verdict(False, f"the amount is above this agent's limit per call ({brl(rule.max_per_call_cents)})")
 
-        if not rule.any_target:
-            target = arguments.get(args.target) if args.target else None
-            if not isinstance(target, str) or not any(fnmatchcase(target, p) for p in rule.targets):
-                return Verdict(False, f"`{args.target}` is not one this agent may act on")
+        target = arguments.get(args.target) if args.target else None
+        if not rule.any_target and (
+            not isinstance(target, str) or not any(fnmatchcase(target, p) for p in rule.targets)
+        ):
+            return Verdict(False, f"`{args.target}` is not one this agent may act on")
+
+        if args.idempotency_key:
+            key = arguments.get(args.idempotency_key)
+            if key is None:
+                key = arguments[args.idempotency_key] = f"{GENERATED_KEY_PREFIX}{uuid.uuid4().hex}"
+            elif not isinstance(key, str) or not key or len(key) > MAX_KEY_LENGTH:
+                return Verdict(False, f"`{args.idempotency_key}` must be a string of 1 to {MAX_KEY_LENGTH} characters")
+        else:
+            key = f"guard-{uuid.uuid4().hex}"  # the upstream never sees it; it only names the ledger entry
 
         local = now.astimezone(m.timezone)
-        day = (tool, local.date())
-        if rule.max_calls_per_day is not None and self.spent.day_calls[day] + 1 > rule.max_calls_per_day:
-            return Verdict(False, f"this agent already made {rule.max_calls_per_day} such calls today")
-        if self.spent.day_cents[day] + amount > rule.max_per_day_cents:
-            return Verdict(False, f"this would go over the agent's daily limit ({_brl(rule.max_per_day_cents)})")
-        if (
-            rule.max_per_month_cents is not None
-            and self.spent.month_cents[tool, local.year, local.month] + amount > rule.max_per_month_cents
-        ):
-            return Verdict(False, f"this would go over the agent's monthly limit ({_brl(rule.max_per_month_cents)})")
-        return Verdict(True, f"within mandate {m.mandate_id}")
+        return SpendRequest(
+            agent_id=m.agent_id,
+            mandate_id=m.mandate_id,
+            tool=tool,
+            amount=amount,
+            key=key,
+            target_hash=hashlib.sha256(target.encode()).hexdigest() if isinstance(target, str) else None,
+            local_day=local.date(),
+            local_month=local.date().replace(day=1),
+            at=now,
+            rule=rule,
+        )
 
 
-def _brl(cents: int) -> str:
+def check_budget(rule: ToolRule, amount: int, usage: Usage) -> Verdict:
+    if rule.max_calls_per_day is not None and usage.day_calls + 1 > rule.max_calls_per_day:
+        return Verdict(False, f"this agent already made {rule.max_calls_per_day} such calls today")
+    if usage.day_cents + amount > rule.max_per_day_cents:
+        return Verdict(False, f"this would go over the agent's daily limit ({brl(rule.max_per_day_cents)})")
+    if rule.max_per_month_cents is not None and usage.month_cents + amount > rule.max_per_month_cents:
+        return Verdict(False, f"this would go over the agent's monthly limit ({brl(rule.max_per_month_cents)})")
+    return Verdict(True, "within the mandate")
+
+
+def brl(cents: int) -> str:
     reais, centavos = divmod(cents, 100)
     return f"R$ {reais:,}".replace(",", ".") + f",{centavos:02d}"
