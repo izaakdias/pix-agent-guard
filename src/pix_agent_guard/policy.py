@@ -50,6 +50,7 @@ class SpendRequest:
     local_month: date  # first day of the month, in the mandate's timezone
     at: datetime
     rule: ToolRule
+    needs_approval: bool = False
 
 
 class MandatePolicy:
@@ -111,6 +112,7 @@ class MandatePolicy:
             local_month=local.date().replace(day=1),
             at=now,
             rule=rule,
+            needs_approval=rule.approval_above_cents is not None and amount > rule.approval_above_cents,
         )
 
 

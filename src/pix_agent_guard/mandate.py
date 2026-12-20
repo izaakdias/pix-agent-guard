@@ -33,7 +33,14 @@ _HEADER_KEYS = {"alg", "kid", "typ"}
 _B64URL = re.compile(r"^[A-Za-z0-9_-]*$")
 
 _MANDATE_KEYS = {"version", "mandate_id", "agent_id", "issued_at", "not_before", "expires_at", "timezone", "tools"}
-_RULE_KEYS = {"max_per_call_cents", "max_per_day_cents", "max_per_month_cents", "max_calls_per_day", "targets"}
+_RULE_KEYS = {
+    "max_per_call_cents",
+    "max_per_day_cents",
+    "max_per_month_cents",
+    "max_calls_per_day",
+    "targets",
+    "approval_above_cents",
+}
 
 
 class MandateError(ConfigError):
@@ -47,6 +54,8 @@ class ToolRule:
     targets: tuple[str, ...]  # fnmatch patterns; ("*",) allows any target
     max_per_month_cents: int | None = None
     max_calls_per_day: int | None = None
+    # Calls above this amount wait for a person to approve them, outside the agent's reach.
+    approval_above_cents: int | None = None
 
     @property
     def any_target(self) -> bool:
@@ -116,7 +125,13 @@ def _rule(data: Any, tool: str) -> ToolRule:
         raise MandateError(f'{where}.targets must be a non-empty list of patterns; use ["*"] to allow any')
     if "*" in targets and len(targets) > 1:
         raise MandateError(f'{where}.targets: "*" already allows any target; list nothing else')
-    return ToolRule(per_call, per_day, tuple(targets), per_month, calls)
+    approval = data.get("approval_above_cents")
+    if approval is not None:
+        approval = _cents(approval, f"{where}.approval_above_cents")
+        if approval >= per_call:
+            # Then no call could ever need approval: a threshold that does nothing is a mistake.
+            raise MandateError(f"{where}: approval_above_cents must be below max_per_call_cents")
+    return ToolRule(per_call, per_day, tuple(targets), per_month, calls, approval)
 
 
 def _no_unknown(data: dict[str, Any], allowed: set[str], where: str) -> None:
@@ -183,19 +198,22 @@ def _b64d(text: str, where: str) -> bytes:
         raise MandateError(f"{where} is not valid base64url") from e
 
 
-def sign_mandate(payload: bytes, private_key: Ed25519PrivateKey, key_id: str) -> str:
+def sign_jws(payload: bytes, private_key: Ed25519PrivateKey, key_id: str, typ: str) -> str:
     """Sign the exact payload bytes. The verifier checks those bytes, so no JSON canonicalization is
     needed: what was signed is byte for byte what gets parsed."""
-    parse_mandate(loads_strict(payload))  # never sign a mandate the guard would refuse
-    header = json.dumps({"alg": "EdDSA", "kid": key_id, "typ": JWS_TYP}, separators=(",", ":")).encode()
+    header = json.dumps({"alg": "EdDSA", "kid": key_id, "typ": typ}, separators=(",", ":")).encode()
     signing_input = f"{_b64e(header)}.{_b64e(payload)}"
     return f"{signing_input}.{_b64e(private_key.sign(signing_input.encode('ascii')))}"
 
 
-def verify_mandate(token: str, trusted_keys: dict[str, Ed25519PublicKey]) -> Mandate:
+def verify_jws(
+    token: str, trusted_keys: dict[str, Ed25519PublicKey], typ: str, what: str, keys_table: str
+) -> tuple[str, Any]:
+    """Check a compact JWS and return (key id, parsed payload). The payload is parsed only after the
+    signature checks out."""
     parts = token.strip().split(".")
     if len(parts) != 3:
-        raise MandateError("a mandate must be a JWS in compact form: header.payload.signature")
+        raise MandateError(f"{what} must be a JWS in compact form: header.payload.signature")
     header_b64, payload_b64, sig_b64 = parts
     header = loads_strict(_b64d(header_b64, "JWS header"))
     if not isinstance(header, dict):
@@ -204,19 +222,28 @@ def verify_mandate(token: str, trusted_keys: dict[str, Ed25519PublicKey]) -> Man
     # confusion attacks work, so anything else is refused, and so is any extra header (e.g. `crit`).
     if header.get("alg") != "EdDSA":
         raise MandateError(f"JWS alg must be EdDSA, got {header.get('alg')!r}")
-    if header.get("typ") != JWS_TYP:
-        raise MandateError(f"JWS typ must be {JWS_TYP!r}")
+    if header.get("typ") != typ:
+        raise MandateError(f"JWS typ must be {typ!r}")
     if set(header) != _HEADER_KEYS:
         raise MandateError(f"JWS header must have exactly {sorted(_HEADER_KEYS)}")
     key_id = header.get("kid")
     if not isinstance(key_id, str) or key_id not in trusted_keys:
-        raise MandateError(f"the mandate is signed with key {key_id!r}, which is not trusted in [mandate.keys]")
+        raise MandateError(f"{what} is signed with key {key_id!r}, which is not trusted in [{keys_table}]")
     try:
         trusted_keys[key_id].verify(_b64d(sig_b64, "JWS signature"), f"{header_b64}.{payload_b64}".encode("ascii"))
     except InvalidSignature as e:
-        raise MandateError("the mandate's signature is not valid: it was changed after signing") from e
-    # Parsed only after the signature checks out.
-    mandate = parse_mandate(loads_strict(_b64d(payload_b64, "JWS payload")))
+        raise MandateError(f"{what}'s signature is not valid: it was changed after signing") from e
+    return key_id, loads_strict(_b64d(payload_b64, "JWS payload"))
+
+
+def sign_mandate(payload: bytes, private_key: Ed25519PrivateKey, key_id: str) -> str:
+    parse_mandate(loads_strict(payload))  # never sign a mandate the guard would refuse
+    return sign_jws(payload, private_key, key_id, JWS_TYP)
+
+
+def verify_mandate(token: str, trusted_keys: dict[str, Ed25519PublicKey]) -> Mandate:
+    key_id, data = verify_jws(token, trusted_keys, JWS_TYP, "the mandate", "mandate.keys")
+    mandate = parse_mandate(data)
     return Mandate(**{**mandate.__dict__, "key_id": key_id})
 
 

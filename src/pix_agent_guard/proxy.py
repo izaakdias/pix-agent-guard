@@ -28,7 +28,9 @@ audit_log = logging.getLogger("pix_agent_guard.audit")
 GUARD_NOTE = (
     "These tools pass through pix-agent-guard. A call it blocks returns an error that starts with "
     "'blocked by pix-agent-guard'; do not retry it or look for another way to do the same thing. "
-    "Tell the user what was blocked and why.\n\n"
+    "Tell the user what was blocked and why. A call that starts with 'held by pix-agent-guard' is "
+    "waiting for a person's approval: tell the user, and repeat exactly the same call only after they "
+    "say it was approved.\n\n"
 )
 
 
@@ -43,10 +45,9 @@ async def list_all_tools(upstream: Client) -> list[types.Tool]:
             return tools
 
 
-def blocked_result(reason: str) -> types.CallToolResult:
-    return types.CallToolResult(
-        content=[types.TextContent(type="text", text=f"blocked by pix-agent-guard: {reason}")], is_error=True
-    )
+def blocked_result(reason: str, *, held: bool = False) -> types.CallToolResult:
+    prefix = "held by pix-agent-guard for approval" if held else "blocked by pix-agent-guard"
+    return types.CallToolResult(content=[types.TextContent(type="text", text=f"{prefix}: {reason}")], is_error=True)
 
 
 def audit(event: str, **fields: Any) -> None:
@@ -98,18 +99,27 @@ def build_proxy(guard: Guard, upstream: Client, *, clock: Callable[[], datetime]
             # may carry a connection string.
             audit("ledger_error", tool=params.name, error=type(e).__name__)
             return blocked_result("the spend ledger is unavailable, so no money-moving call can be checked")
-        audit(
-            "decision",
-            tool=params.name,
-            tool_class=decision.tool_class.label if decision.tool_class else None,
-            allowed=decision.allowed,
-            reason=decision.reason,
-            mandate_id=decision.mandate_id,
-            entry_id=decision.entry_id,
-            arg_keys=sorted(arguments),
-        )
+        try:
+            audit(
+                "decision",
+                tool=params.name,
+                tool_class=decision.tool_class.label if decision.tool_class else None,
+                allowed=decision.allowed,
+                held=decision.held,
+                reason=decision.reason,
+                mandate_id=decision.mandate_id,
+                entry_id=decision.entry_id,
+                approval_id=decision.approval_id,
+                arg_keys=sorted(arguments),
+            )
+        except Exception as e:
+            # Nothing goes through unrecorded. The call was never forwarded, so its entry is released.
+            if decision.entry_id is not None:
+                await guard.ledger.resolve(decision.entry_id, "released")
+            logging.getLogger(__name__).error("audit log not writable: %s", type(e).__name__)
+            return blocked_result("the audit log cannot be written, so no call goes through")
         if not decision.allowed:
-            return blocked_result(decision.reason)
+            return blocked_result(decision.reason, held=decision.held)
         try:
             result = await upstream.call_tool(params.name, arguments)
         except MCPError as e:

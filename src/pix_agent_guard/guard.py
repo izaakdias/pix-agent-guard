@@ -6,18 +6,20 @@ This module does no I/O, so every rule can be tested without a server.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import mcp_types as types
 
+from .approvals import args_hash, verify_approval
 from .config import ConfigError, GuardConfig, ToolClass
 from .ledger import Ledger, MemoryLedger
 from .lock import fingerprint
-from .mandate import Mandate
-from .policy import MandatePolicy, Verdict, check_budget
+from .mandate import Mandate, public_key_from_text
+from .policy import MandatePolicy, SpendRequest, Verdict, brl, check_budget
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,8 @@ class Decision:
     tool_class: ToolClass | None = None
     mandate_id: str | None = None
     entry_id: int | None = None  # the ledger entry to settle once the upstream answers
+    approval_id: str | None = None
+    held: bool = False  # waiting for a person's approval, rather than refused
 
 
 def claimed_class(tool: types.Tool) -> ToolClass | None:
@@ -96,6 +100,10 @@ class Guard:
             else:
                 self.exposed[name] = (tool, cls)
 
+        self.approver_keys = {
+            kid: public_key_from_text(pub, f"approvals.keys.{kid}")
+            for kid, pub in (config.approvals.keys.items() if config.approvals else ())
+        }
         self.policy: MandatePolicy | None = None
         if config.money_out == "mandate":
             if mandate is None:
@@ -119,6 +127,11 @@ class Guard:
             args = self.config.money_args[tool]
             if not rule.any_target and args.target is None:
                 raise ConfigError(f"the mandate limits targets of {tool!r}, but [money_out_args.{tool}] names none")
+            if rule.approval_above_cents is not None and self.config.approvals is None:
+                # Holding a call for a person who has no way to approve it would block it forever.
+                raise ConfigError(
+                    f"the mandate asks for approval of {tool!r} above an amount, but there is no [approvals]"
+                )
         for tool, args in self.config.money_args.items():
             # The lock pins the schema, but this catches a config that names the wrong argument.
             for arg in filter(None, (args.amount, args.target, args.idempotency_key)):
@@ -148,9 +161,56 @@ class Guard:
         request = self.policy.precheck(name, arguments, now)
         if isinstance(request, Verdict):
             return Decision(False, request.reason, cls, mandate_id)
+        if request.needs_approval:
+            return await self._with_approval(name, arguments, request, cls)
         reservation = await self.ledger.reserve(
             request, lambda usage: check_budget(request.rule, request.amount, usage)
         )
         verdict = reservation.verdict
         reason = f"within mandate {mandate_id}" if verdict.allowed else verdict.reason
         return Decision(verdict.allowed, reason, cls, mandate_id, reservation.entry_id)
+
+    async def _with_approval(
+        self, name: str, arguments: MutableMapping[str, Any], request: SpendRequest, cls: ToolClass
+    ) -> Decision:
+        assert self.config.approvals is not None and request.rule.approval_above_cents is not None
+        key_arg = self.config.money_args[name].idempotency_key
+        mandate_id = request.mandate_id
+
+        def check(usage: Any) -> Verdict:
+            return check_budget(request.rule, request.amount, usage)
+
+        found = await self.ledger.open_approval(
+            request,
+            args_hash(name, arguments, key_arg),
+            {k: v for k, v in arguments.items() if k != key_arg},
+            request.at + timedelta(minutes=self.config.approvals.ttl_minutes),
+            check,
+        )
+        if isinstance(found, Verdict):
+            return Decision(False, found.reason, cls, mandate_id)
+        apr = found.approval_id
+        if found.state == "pending":
+            reason = (
+                f"{brl(request.amount)} is above the {brl(request.rule.approval_above_cents)} this agent may move "
+                f"without a person's approval. Request {apr} is waiting for an approver (it lapses at "
+                f"{found.expires_at.isoformat(timespec='minutes')}). Tell the user; once they say it was "
+                "approved, make exactly the same call again."
+            )
+            return Decision(False, reason, cls, mandate_id, approval_id=apr, held=True)
+        if found.state == "denied":
+            return Decision(False, f"request {apr} was denied by {found.decided_by}", cls, mandate_id, approval_id=apr)
+        problem = verify_approval(found, self.approver_keys)
+        if problem is not None:
+            return Decision(False, problem, cls, mandate_id, approval_id=apr)
+        # Forward with the key of the approved request: that is the call the approver saw and signed.
+        if key_arg:
+            arguments[key_arg] = found.key
+        reservation = await self.ledger.consume_approval(apr, dataclasses.replace(request, key=found.key), check)
+        verdict = reservation.verdict
+        reason = (
+            f"approved by {found.decided_by} ({apr}), within mandate {mandate_id}"
+            if verdict.allowed
+            else verdict.reason
+        )
+        return Decision(verdict.allowed, reason, cls, mandate_id, reservation.entry_id, apr)

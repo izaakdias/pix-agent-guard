@@ -11,16 +11,22 @@ is not, so only a lookup that proves the call did nothing gives budget back.
 
 The budget check and the new entry are one atomic step: in memory because no `await` separates them,
 in Postgres because they run in one transaction holding a lock for this agent and tool.
+
+The ledger also keeps approval requests (see approvals.py): opening one checks the budget, and using
+an approved one checks it again and reserves the entry in the same atomic step, so an approval is used
+at most once.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
+from .approvals import Approval, new_approval_id
 from .config import ConfigError, GuardConfig
 from .policy import SpendRequest, Usage, Verdict
 
@@ -54,6 +60,32 @@ class Ledger(Protocol):
     async def usage(self, agent_id: str, tool: str, local_day: Any, local_month: Any) -> Usage: ...
     async def aclose(self) -> None: ...
 
+    async def open_approval(
+        self,
+        req: SpendRequest,
+        args_hash: str,
+        arguments: dict[str, Any],
+        expires_at: datetime,
+        check: Callable[[Usage], Verdict],
+    ) -> Approval | Verdict:
+        """The live request for this call (pending, approved or denied), or a new pending one if the
+        budget allows the call now; otherwise the budget's verdict, so nobody is asked to approve a call
+        that would be refused anyway."""
+        ...
+
+    async def consume_approval(
+        self, approval_id: str, req: SpendRequest, check: Callable[[Usage], Verdict]
+    ) -> Reservation: ...
+    async def decide_approval(
+        self, approval_id: str, state: Literal["approved", "denied"], token: str, decided_by: str, decided_at: datetime
+    ) -> bool: ...
+    async def get_approval(self, approval_id: str) -> Approval | None: ...
+    async def list_approvals(self, now: datetime) -> list[Approval]: ...
+
+
+def approval_gone(approval_id: str) -> Verdict:
+    return Verdict(False, f"approval {approval_id} is no longer valid (used, expired or never approved)")
+
 
 def key_used(key: str) -> Verdict:
     return Verdict(
@@ -78,6 +110,7 @@ class MemoryLedger:
 
     kind: str = "memory"
     rows: list[_Row] = field(default_factory=list)
+    approvals: dict[str, Approval] = field(default_factory=dict)
 
     def reserve_now(self, req: SpendRequest, check: Callable[[Usage], Verdict]) -> Reservation:
         # Synchronous on purpose: no task switch can happen between the check and the append.
@@ -127,6 +160,75 @@ class MemoryLedger:
             and r.entry.created_at < created_before
         ]
 
+    async def open_approval(
+        self,
+        req: SpendRequest,
+        args_hash: str,
+        arguments: dict[str, Any],
+        expires_at: datetime,
+        check: Callable[[Usage], Verdict],
+    ) -> Approval | Verdict:
+        live = [
+            a
+            for a in self.approvals.values()
+            if (a.agent_id, a.tool, a.args_hash) == (req.agent_id, req.tool, args_hash)
+            and a.state != "used"
+            and a.expires_at > req.at
+        ]
+        if live:
+            return max(live, key=lambda a: a.requested_at)
+        verdict = check(self._usage(req.agent_id, req.tool, req.local_day, req.local_month))
+        if not verdict.allowed:
+            return verdict
+        approval = Approval(
+            new_approval_id(), req.agent_id, req.tool, req.mandate_id, args_hash, req.amount, req.key,
+            dict(arguments), "pending", req.at, expires_at,
+        )  # fmt: skip
+        self.approvals[approval.approval_id] = approval
+        return approval
+
+    async def consume_approval(
+        self, approval_id: str, req: SpendRequest, check: Callable[[Usage], Verdict]
+    ) -> Reservation:
+        a = self.approvals.get(approval_id)
+        if (
+            a is None
+            or a.state != "approved"
+            or a.expires_at <= req.at
+            or (a.agent_id, a.tool)
+            != (
+                req.agent_id,
+                req.tool,
+            )
+        ):
+            return Reservation(approval_gone(approval_id))
+        reservation = self.reserve_now(req, check)
+        if reservation.entry_id is not None:
+            self.approvals[approval_id] = dataclasses.replace(a, state="used", arguments=None)
+        return reservation
+
+    async def decide_approval(
+        self, approval_id: str, state: Literal["approved", "denied"], token: str, decided_by: str, decided_at: datetime
+    ) -> bool:
+        a = self.approvals.get(approval_id)
+        if a is None or a.state != "pending" or a.expires_at <= decided_at:
+            return False
+        self.approvals[approval_id] = dataclasses.replace(
+            a,
+            state=state,
+            decision=token,
+            decided_by=decided_by,
+            decided_at=decided_at,
+            arguments=a.arguments if state == "approved" else None,
+        )
+        return True
+
+    async def get_approval(self, approval_id: str) -> Approval | None:
+        return self.approvals.get(approval_id)
+
+    async def list_approvals(self, now: datetime) -> list[Approval]:
+        return [a for a in self.approvals.values() if a.state == "pending" and a.expires_at > now]
+
     async def aclose(self) -> None:
         return None
 
@@ -152,7 +254,35 @@ CREATE TABLE IF NOT EXISTS pix_guard_spend (
 CREATE INDEX IF NOT EXISTS pix_guard_spend_month ON pix_guard_spend (agent_id, tool, local_month);
 CREATE INDEX IF NOT EXISTS pix_guard_spend_open ON pix_guard_spend (agent_id, state)
     WHERE state IN ('reserved', 'unknown');
+
+CREATE TABLE IF NOT EXISTS pix_guard_approval (
+    id            text        PRIMARY KEY,
+    agent_id      text        NOT NULL,
+    tool          text        NOT NULL,
+    mandate_id    text        NOT NULL,
+    args_hash     text        NOT NULL,
+    amount_cents  bigint      NOT NULL CHECK (amount_cents > 0),
+    idem_key      text        NOT NULL,
+    arguments     jsonb,      -- for the approver to read; cleared once the request is used or denied
+    state         text        NOT NULL CHECK (state IN ('pending', 'approved', 'denied', 'used')),
+    requested_at  timestamptz NOT NULL,
+    expires_at    timestamptz NOT NULL,
+    decision      text,       -- the approver's signed decision (compact JWS)
+    decided_by    text,
+    decided_at    timestamptz,
+    entry_id      bigint      REFERENCES pix_guard_spend (id)
+);
+CREATE INDEX IF NOT EXISTS pix_guard_approval_call ON pix_guard_approval (agent_id, tool, args_hash);
+CREATE INDEX IF NOT EXISTS pix_guard_approval_pending ON pix_guard_approval (expires_at) WHERE state = 'pending';
 """
+
+_APPROVAL_COLUMNS = """id, agent_id, tool, mandate_id, args_hash, amount_cents, idem_key, arguments, state,
+                       requested_at, expires_at, decision, decided_by, decided_at"""
+
+
+def _approval(row: Any) -> Approval:
+    return Approval(row[0], row[1], row[2], row[3], row[4], int(row[5]), *row[6:])
+
 
 # Any fixed number: two guards starting at once must not both run CREATE TABLE IF NOT EXISTS, which
 # can fail with a duplicate-type error when it races.
@@ -190,42 +320,52 @@ class PostgresLedger:
 
     async def reserve(self, req: SpendRequest, check: Callable[[Usage], Verdict]) -> Reservation:
         async with self.pool.connection() as conn, conn.transaction():
-            # Serialize money_out calls of one agent and tool, in every guard process. Row locks
-            # (SELECT ... FOR UPDATE) would not do: before the first call of the day there is no row to
-            # lock. The two-key form takes one hash per value, so no separator can make two different
-            # (agent, tool) pairs collide by construction; a hash collision only makes them wait.
-            await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (req.agent_id, req.tool))
-            cur = await conn.execute(
-                "SELECT 1 FROM pix_guard_spend WHERE agent_id = %s AND tool = %s AND idem_key = %s",
-                (req.agent_id, req.tool, req.key),
-            )
-            if await cur.fetchone():
-                return Reservation(key_used(req.key))
-            cur = await conn.execute(
-                _USAGE, {"agent": req.agent_id, "tool": req.tool, "day": req.local_day, "month": req.local_month}
-            )
-            day_cents, day_calls, month_cents = await cur.fetchone()
-            verdict = check(Usage(int(day_cents), int(day_calls), int(month_cents)))
-            if not verdict.allowed:
-                return Reservation(verdict)
-            cur = await conn.execute(
-                """INSERT INTO pix_guard_spend (agent_id, tool, mandate_id, idem_key, amount_cents, target_hash,
-                                                local_day, local_month, state, created_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'reserved', %s) RETURNING id""",
-                (
-                    req.agent_id,
-                    req.tool,
-                    req.mandate_id,
-                    req.key,
-                    req.amount,
-                    req.target_hash,
-                    req.local_day,
-                    req.local_month,
-                    req.at,
-                ),
-            )
-            (entry_id,) = await cur.fetchone()
-            return Reservation(verdict, entry_id)
+            await self._lock(conn, req)
+            return await self._reserve_locked(conn, req, check)
+
+    @staticmethod
+    async def _lock(conn: Any, req: SpendRequest) -> None:
+        # Serialize money_out calls of one agent and tool, in every guard process. Row locks
+        # (SELECT ... FOR UPDATE) would not do: before the first call of the day there is no row to
+        # lock. The two-key form takes one hash per value, so no separator can make two different
+        # (agent, tool) pairs collide by construction; a hash collision only makes them wait.
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (req.agent_id, req.tool))
+
+    async def _usage_locked(self, conn: Any, req: SpendRequest) -> Usage:
+        cur = await conn.execute(
+            _USAGE, {"agent": req.agent_id, "tool": req.tool, "day": req.local_day, "month": req.local_month}
+        )
+        day_cents, day_calls, month_cents = await cur.fetchone()
+        return Usage(int(day_cents), int(day_calls), int(month_cents))
+
+    async def _reserve_locked(self, conn: Any, req: SpendRequest, check: Callable[[Usage], Verdict]) -> Reservation:
+        cur = await conn.execute(
+            "SELECT 1 FROM pix_guard_spend WHERE agent_id = %s AND tool = %s AND idem_key = %s",
+            (req.agent_id, req.tool, req.key),
+        )
+        if await cur.fetchone():
+            return Reservation(key_used(req.key))
+        verdict = check(await self._usage_locked(conn, req))
+        if not verdict.allowed:
+            return Reservation(verdict)
+        cur = await conn.execute(
+            """INSERT INTO pix_guard_spend (agent_id, tool, mandate_id, idem_key, amount_cents, target_hash,
+                                local_day, local_month, state, created_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'reserved', %s) RETURNING id""",
+            (
+                req.agent_id,
+                req.tool,
+                req.mandate_id,
+                req.key,
+                req.amount,
+                req.target_hash,
+                req.local_day,
+                req.local_month,
+                req.at,
+            ),
+        )
+        (entry_id,) = await cur.fetchone()
+        return Reservation(verdict, entry_id)
 
     async def usage(self, agent_id: str, tool: str, local_day: Any, local_month: Any) -> Usage:
         async with self.pool.connection() as conn:
@@ -255,6 +395,99 @@ class PostgresLedger:
                 (agent_id, created_before),
             )
             return [Entry(row[0], row[1], row[2], int(row[3]), row[4], row[5]) for row in await cur.fetchall()]
+
+    async def open_approval(
+        self,
+        req: SpendRequest,
+        args_hash: str,
+        arguments: dict[str, Any],
+        expires_at: datetime,
+        check: Callable[[Usage], Verdict],
+    ) -> Approval | Verdict:
+        from psycopg.types.json import Jsonb
+
+        async with self.pool.connection() as conn, conn.transaction():
+            # Same lock as reserve: two identical calls arriving together open one request, not two.
+            await self._lock(conn, req)
+            cur = await conn.execute(
+                f"""SELECT {_APPROVAL_COLUMNS} FROM pix_guard_approval
+                     WHERE agent_id = %s AND tool = %s AND args_hash = %s AND state <> 'used' AND expires_at > %s
+                     ORDER BY requested_at DESC LIMIT 1""",
+                (req.agent_id, req.tool, args_hash, req.at),
+            )
+            if row := await cur.fetchone():
+                return _approval(row)
+            verdict = check(await self._usage_locked(conn, req))
+            if not verdict.allowed:
+                return verdict
+            cur = await conn.execute(
+                f"""INSERT INTO pix_guard_approval (id, agent_id, tool, mandate_id, args_hash, amount_cents, idem_key,
+                                                    arguments, state, requested_at, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s) RETURNING {_APPROVAL_COLUMNS}""",
+                (
+                    new_approval_id(),
+                    req.agent_id,
+                    req.tool,
+                    req.mandate_id,
+                    args_hash,
+                    req.amount,
+                    req.key,
+                    Jsonb(arguments),
+                    req.at,
+                    expires_at,
+                ),
+            )
+            return _approval(await cur.fetchone())
+
+    async def consume_approval(
+        self, approval_id: str, req: SpendRequest, check: Callable[[Usage], Verdict]
+    ) -> Reservation:
+        async with self.pool.connection() as conn, conn.transaction():
+            await self._lock(conn, req)
+            cur = await conn.execute(
+                """SELECT 1 FROM pix_guard_approval
+                    WHERE id = %s AND agent_id = %s AND tool = %s AND state = 'approved' AND expires_at > %s""",
+                (approval_id, req.agent_id, req.tool, req.at),
+            )
+            if not await cur.fetchone():
+                return Reservation(approval_gone(approval_id))
+            reservation = await self._reserve_locked(conn, req, check)
+            if reservation.entry_id is not None:
+                await conn.execute(
+                    "UPDATE pix_guard_approval SET state = 'used', arguments = NULL, entry_id = %s WHERE id = %s",
+                    (reservation.entry_id, approval_id),
+                )
+            return reservation
+
+    async def decide_approval(
+        self, approval_id: str, state: Literal["approved", "denied"], token: str, decided_by: str, decided_at: datetime
+    ) -> bool:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """UPDATE pix_guard_approval
+                      SET state = %s, decision = %s, decided_by = %s, decided_at = %s,
+                          arguments = CASE WHEN %s = 'denied' THEN NULL ELSE arguments END
+                    WHERE id = %s AND state = 'pending' AND expires_at > %s""",
+                (state, token, decided_by, decided_at, state, approval_id, decided_at),
+            )
+            return cur.rowcount == 1
+
+    async def get_approval(self, approval_id: str) -> Approval | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT {_APPROVAL_COLUMNS} FROM pix_guard_approval WHERE id = %s", (approval_id,)
+            )
+            row = await cur.fetchone()
+            return _approval(row) if row else None
+
+    async def list_approvals(self, now: datetime) -> list[Approval]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"""SELECT {_APPROVAL_COLUMNS} FROM pix_guard_approval
+                     WHERE state = 'pending' AND expires_at > %s ORDER BY requested_at""",
+                (now,),
+            )
+            return [_approval(row) for row in await cur.fetchall()]
 
     async def aclose(self) -> None:
         await self.pool.close()

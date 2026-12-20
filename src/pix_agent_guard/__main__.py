@@ -5,6 +5,9 @@ pix-agent-guard serve  --config guard.toml   # serve the guarded tools over stdi
 pix-agent-guard reconcile --config guard.toml   # settle money_out calls whose outcome is unknown
 pix-agent-guard keygen --kid ops-2026 --out ops-2026.key          # issuer key pair (keep the .key away from agents)
 pix-agent-guard sign   --key ops-2026.key --kid ops-2026 mandate.json --out agent.mandate.jws
+pix-agent-guard approvals --config guard.toml   # list calls waiting for a person's approval
+pix-agent-guard approve apr-… --key ana.key --kid ana --config guard.toml [--deny]
+pix-agent-guard verify-audit audit.jsonl        # check the audit file's hash chain
 """
 
 from __future__ import annotations
@@ -21,12 +24,15 @@ import anyio
 from mcp import Client, StdioServerParameters
 from mcp.server.stdio import stdio_server
 
+from . import audit as audit_file
+from .approvals import sign_decision
 from .config import ConfigError, GuardConfig, find_startup_error, load_config
 from .guard import Guard
 from .ledger import open_ledger
 from .lock import fingerprint, write_lock
 from .mandate import generate_key, load_private_key, public_key_text, sign_mandate
-from .proxy import build_guard, build_proxy, list_all_tools, utc_now
+from .policy import brl
+from .proxy import audit, build_guard, build_proxy, list_all_tools, utc_now
 from .reconcile import reconcile
 
 
@@ -87,13 +93,81 @@ async def reconcile_cmd(config: GuardConfig) -> None:
     print(f"reconciled {sum(o.after != o.before for o in outcomes)} of {len(outcomes)} open entries", file=sys.stderr)
 
 
+def _needs_approvals(config: GuardConfig) -> None:
+    if config.approvals is None:
+        raise ConfigError("this config has no [approvals]")
+
+
+async def approvals_cmd(config: GuardConfig, _args: argparse.Namespace) -> None:
+    _needs_approvals(config)
+    ledger = await open_ledger(config)
+    try:
+        pending = await ledger.list_approvals(utc_now())
+    finally:
+        await ledger.aclose()
+    for a in pending:
+        line = {
+            "approval_id": a.approval_id,
+            "agent_id": a.agent_id,
+            "tool": a.tool,
+            "amount": brl(a.amount),
+            "arguments": a.arguments,
+            "requested_at": a.requested_at.isoformat(),
+            "expires_at": a.expires_at.isoformat(),
+        }
+        print(json.dumps(line, ensure_ascii=False, sort_keys=True))
+    print(f"{len(pending)} request(s) waiting", file=sys.stderr)
+
+
+async def approve_cmd(config: GuardConfig, args: argparse.Namespace) -> None:
+    _needs_approvals(config)
+    assert config.approvals is not None
+    choice = "deny" if args.deny else "approve"
+    pub = config.approvals.keys.get(args.kid)
+    if pub is None:
+        raise ConfigError(f"key id {args.kid!r} is not under [approvals.keys], so the guard would not trust it")
+    key = load_private_key(Path(args.key))
+    if public_key_text(key.public_key()) != pub:
+        raise ConfigError(f"{args.key} is not the private key for {args.kid!r} in [approvals.keys]")
+    ledger = await open_ledger(config)
+    try:
+        approval = await ledger.get_approval(args.approval_id)
+        now = utc_now()
+        if approval is None:
+            raise ConfigError(f"no approval request {args.approval_id}")
+        if approval.state != "pending" or approval.expires_at <= now:
+            raise ConfigError(f"request {args.approval_id} is {approval.state}, or has lapsed: nothing to decide")
+        token = sign_decision(approval, choice, now, key, args.kid)
+        state = "approved" if choice == "approve" else "denied"
+        if not await ledger.decide_approval(approval.approval_id, state, token, args.kid, now):
+            raise ConfigError(f"request {args.approval_id} was decided or lapsed meanwhile")
+    finally:
+        await ledger.aclose()
+    audit("approval_decided", approval_id=approval.approval_id, decision=state, approver=args.kid, tool=approval.tool)
+    print(
+        f"{state} {approval.approval_id}: {approval.tool} {brl(approval.amount)} for {approval.agent_id}",
+        file=sys.stderr,
+    )
+
+
+def verify_audit(args: argparse.Namespace) -> None:
+    try:
+        count, head = audit_file.verify_chain(Path(args.path))
+    except FileNotFoundError as e:
+        raise ConfigError(f"audit file not found: {args.path}") from e
+    except audit_file.AuditChainError as e:
+        print(f"pix-agent-guard: audit chain broken at {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"ok: {count} line(s), head {head}")
+
+
 def keygen(args: argparse.Namespace) -> None:
     key = generate_key(Path(args.out))
     print(
         f"wrote private key {args.out} (mode 600). Keep it with the mandate issuer, never next to an agent.",
         file=sys.stderr,
     )
-    print("Add this line under [mandate.keys] in the guard's config:", file=sys.stderr)
+    print("Add this line under [mandate.keys] (an issuer) or [approvals.keys] (an approver):", file=sys.stderr)
     print(f'{args.kid} = "{public_key_text(key.public_key())}"')
 
 
@@ -117,8 +191,18 @@ def main(argv: list[str] | None = None) -> None:
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--config", default="guard.toml", help="path to the TOML config (default: guard.toml)")
-    p = sub.add_parser("keygen", help="create an Ed25519 key pair for signing mandates")
-    p.add_argument("--kid", required=True, help="key id, as it will appear under [mandate.keys]")
+    p = sub.add_parser("approvals", help="list calls waiting for a person's approval")
+    p.add_argument("--config", default="guard.toml", help="path to the TOML config (default: guard.toml)")
+    p = sub.add_parser("approve", help="approve (or --deny) one held call, signed with your approver key")
+    p.add_argument("approval_id", help="the request id, apr-…")
+    p.add_argument("--key", required=True, help="your approver private key file")
+    p.add_argument("--kid", required=True, help="your key id under [approvals.keys]")
+    p.add_argument("--deny", action="store_true", help="deny instead of approving")
+    p.add_argument("--config", default="guard.toml", help="path to the TOML config (default: guard.toml)")
+    p = sub.add_parser("verify-audit", help="check an audit file's hash chain")
+    p.add_argument("path", help="the audit file ([audit] path)")
+    p = sub.add_parser("keygen", help="create an Ed25519 key pair (mandate issuers and approvers)")
+    p.add_argument("--kid", required=True, help="key id, as it will appear under [mandate.keys] or [approvals.keys]")
     p.add_argument("--out", required=True, help="where to write the private key (refuses to overwrite)")
     p = sub.add_parser("sign", help="validate and sign a mandate JSON file")
     p.add_argument("mandate", help="the mandate as JSON")
@@ -134,10 +218,18 @@ def main(argv: list[str] | None = None) -> None:
             keygen(args)
         elif args.command == "sign":
             sign(args)
+        elif args.command == "verify-audit":
+            verify_audit(args)
         else:
             config = load_config(args.config)
-            commands = {"serve": serve, "lock": lock, "reconcile": reconcile_cmd}
-            anyio.run(commands[args.command], config)
+            if config.audit_path is not None:
+                audit_file.attach(config.audit_path)
+            if args.command in ("approvals", "approve"):
+                command = {"approvals": approvals_cmd, "approve": approve_cmd}[args.command]
+                anyio.run(command, config, args)
+            else:
+                commands = {"serve": serve, "lock": lock, "reconcile": reconcile_cmd}
+                anyio.run(commands[args.command], config)
     except (ConfigError, FileNotFoundError, BaseExceptionGroup) as e:
         error = find_startup_error(e)
         if error is None:

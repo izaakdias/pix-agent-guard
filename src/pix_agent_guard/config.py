@@ -84,6 +84,14 @@ class MandateSettings:
 
 
 @dataclass(frozen=True)
+class ApprovalSettings:
+    """Who may approve calls above a mandate's approval_above_cents, and for how long a request lives."""
+
+    keys: dict[str, str]  # approver key id -> Ed25519 public key; the private keys stay with the people
+    ttl_minutes: int = 60  # a request not decided, or approved but not used, within this time lapses
+
+
+@dataclass(frozen=True)
 class GuardConfig:
     upstream: Upstream
     tools: dict[str, ToolClass]
@@ -93,13 +101,26 @@ class GuardConfig:
     money_args: dict[str, MoneyArgs] = field(default_factory=dict)
     ledger_url_env: str | None = None  # None: spending is counted in memory
     reconcile: dict[str, Reconcile] = field(default_factory=dict)
+    approvals: ApprovalSettings | None = None
+    audit_path: Path | None = None  # None: audit lines go to stderr only, without a hash chain
     source: Path | None = field(default=None, compare=False)
 
     def tools_of(self, cls: ToolClass) -> list[str]:
         return sorted(name for name, c in self.tools.items() if c is cls)
 
 
-_TOP_KEYS = {"upstream", "tools", "lock", "policy", "mandate", "money_out_args", "ledger", "reconcile"}
+_TOP_KEYS = {
+    "upstream",
+    "tools",
+    "lock",
+    "policy",
+    "mandate",
+    "money_out_args",
+    "ledger",
+    "reconcile",
+    "approvals",
+    "audit",
+}
 _UPSTREAM_KEYS = {"command", "args", "url", "env_passthrough"}
 _TOOLS_KEYS = {c.label for c in ToolClass}
 _MONEY_OUT_MODES = {"deny", "mandate"}
@@ -154,10 +175,14 @@ def parse_config(data: dict[str, Any], *, base_dir: Path = Path("."), source: Pa
     if money_out not in _MONEY_OUT_MODES:
         raise ConfigError(f"policy.money_out must be one of {sorted(_MONEY_OUT_MODES)}, got {money_out!r}")
 
-    mandate, money_args, ledger_url_env, reconcile = None, {}, None, {}
+    audit = _table(data, "audit", required=False)
+    _no_unknown_keys("[audit]", audit, {"path"})
+    audit_path = _path(audit.get("path"), "audit.path", base_dir) if audit else None
+
+    mandate, money_args, ledger_url_env, reconcile, approvals = None, {}, None, {}, None
     if money_out == "deny":
         # Settings that would do nothing are refused, so nobody believes limits apply when they don't.
-        for key in ("mandate", "money_out_args", "ledger", "reconcile"):
+        for key in ("mandate", "money_out_args", "ledger", "reconcile", "approvals"):
             if key in data:
                 raise ConfigError(f'[{key}] has no effect while policy.money_out = "deny"')
     else:
@@ -169,6 +194,11 @@ def parse_config(data: dict[str, Any], *, base_dir: Path = Path("."), source: Pa
             # The name of an environment variable, never the URL itself: it usually holds a password.
             ledger_url_env = _str(ledger.get("url_env"), "ledger.url_env")
         reconcile = _reconcile(_table(data, "reconcile", required=False), tools, money_args)
+        approvals = _approvals(_table(data, "approvals", required=False))
+        if approvals is not None and ledger_url_env is None:
+            # The person approving runs `pix-agent-guard approve` in another process, which can only
+            # reach the guard's pending requests through a shared database.
+            raise ConfigError("[approvals] needs a [ledger]: requests are decided from another process")
 
     return GuardConfig(
         upstream=upstream,
@@ -179,6 +209,8 @@ def parse_config(data: dict[str, Any], *, base_dir: Path = Path("."), source: Pa
         money_args=money_args,
         ledger_url_env=ledger_url_env,
         reconcile=reconcile,
+        approvals=approvals,
+        audit_path=audit_path,
         source=source,
     )
 
@@ -196,6 +228,21 @@ def _mandate_settings(table: dict[str, Any], base_dir: Path) -> MandateSettings:
         keys=dict(keys),
         revoked=frozenset(_str_list(table.get("revoked", []), "mandate.revoked")),
     )
+
+
+def _approvals(table: dict[str, Any]) -> ApprovalSettings | None:
+    if not table:
+        return None
+    _no_unknown_keys("[approvals]", table, {"keys", "ttl_minutes"})
+    keys = table.get("keys")
+    if not isinstance(keys, dict) or not keys:
+        raise ConfigError("[approvals.keys] must map at least one approver key id to a public key")
+    for kid, pub in keys.items():
+        _str(pub, f"approvals.keys.{kid}")
+    ttl = table.get("ttl_minutes", 60)
+    if not isinstance(ttl, int) or isinstance(ttl, bool) or not 1 <= ttl <= 7 * 24 * 60:
+        raise ConfigError("approvals.ttl_minutes must be an integer from 1 to 10080 (a week)")
+    return ApprovalSettings(keys=dict(keys), ttl_minutes=ttl)
 
 
 def _money_args(table: dict[str, Any], tools: dict[str, ToolClass]) -> dict[str, MoneyArgs]:
